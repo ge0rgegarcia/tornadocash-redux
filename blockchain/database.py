@@ -223,21 +223,8 @@ class SQLite(Interface):
 
     def add_synchronized(self, block_number: int, deposits: list[EventDeposit],
                          withdrawals: list[EventWithdraw]) -> bool:
-        sql: list[str] = [
-            f'UPDATE t_info SET latest_blk_num = {block_number} WHERE latest_blk_num < {block_number};',
-            f'UPDATE t_info SET unspent_count = unspent_count + {len(deposits)} - {len(withdrawals)};',
-        ]
-        leaf_index: int = -1
-        for e in deposits:
-            if e.leaf_index > leaf_index:
-                leaf_index = e.leaf_index
-            sql.append(f'INSERT INTO t_event_deposit(timestamp, blk_num, tx_hash, commitment, leaf_index) SELECT {e.timestamp}, {e.blk_num}, "{e.tx_hash.to_0x_hex()}", "{e.commitment.to_0x_hex()}", {e.leaf_index} WHERE NOT EXISTS (SELECT 1 FROM t_event_deposit WHERE tx_hash=\'{e.tx_hash.to_0x_hex()}\' AND commitment=\'{e.commitment.to_0x_hex()}\');')
-        for e in withdrawals:
-            sql.append(f'INSERT INTO t_event_withdraw(blk_num, tx_hash, nullifier_hash, recipient, fee) SELECT {e.blk_num}, "{e.tx_hash.to_0x_hex()}", "{e.nullifier_hash.to_0x_hex()}", "{e.recipient}", "{str(e.fee)}" WHERE NOT EXISTS (SELECT 1 FROM t_event_withdraw WHERE tx_hash=\'{e.tx_hash.to_0x_hex()}\' AND nullifier_hash=\'{e.nullifier_hash.to_0x_hex()}\');')
-        if leaf_index >= 0:
-            sql.append(f'UPDATE t_info SET latest_leaf_index = {leaf_index} WHERE latest_leaf_index < {leaf_index};')
         with self.mutex:
-            return self._insert(sql)
+            return self._insert(block_number, deposits, withdrawals)
 
     def note_age(self, commitment: HexBytes) -> tuple[int, int] | None:
         sql_deposit: str = f'SELECT COUNT(*) FROM t_event_deposit WHERE leaf_index > (SELECT leaf_index FROM t_event_deposit WHERE commitment="{commitment.to_0x_hex()}");'
@@ -268,7 +255,8 @@ class SQLite(Interface):
 
         return result
 
-    def _insert(self, sql: list[str]) -> bool:
+    def _insert(self, block_number: int, deposits: list[EventDeposit],
+                withdrawals: list[EventWithdraw]) -> bool:
         if not self.opened:
             log.error(self.TAG, f'Database not opened')
             return False
@@ -278,13 +266,38 @@ class SQLite(Interface):
         def _() -> None:
             nonlocal succeed
             try:
-                for q in sql:
-                    self.cursor.execute(q)
+                self.connection.execute('BEGIN IMMEDIATE;')
+                self.cursor.execute('SELECT latest_leaf_index, EXISTS(SELECT 1 FROM t_event_deposit) FROM t_info;')
+                latest_leaf, has_deposits = self.cursor.fetchone()
+                latest_leaf = latest_leaf if has_deposits else -1
+                unspent_change: int = 0
+                for e in sorted(deposits, key=lambda event: event.leaf_index):
+                    values: tuple = (e.timestamp, e.blk_num, e.tx_hash.to_0x_hex(), e.commitment.to_0x_hex(), e.leaf_index)
+                    self.cursor.execute('SELECT timestamp, blk_num, tx_hash, commitment, leaf_index FROM t_event_deposit WHERE leaf_index=? OR (tx_hash=? AND commitment=?);',
+                                        (e.leaf_index, values[2], values[3]))
+                    existing: list[tuple] = self.cursor.fetchall()
+                    if existing:
+                        if existing != [values]:
+                            raise ValueError(f'Conflicting deposit at leaf index {e.leaf_index}.')
+                        continue
+                    if e.leaf_index != latest_leaf + 1:
+                        raise ValueError(f'Missing deposit: expected leaf index {latest_leaf + 1}, received {e.leaf_index}.')
+                    self.cursor.execute('INSERT INTO t_event_deposit(timestamp, blk_num, tx_hash, commitment, leaf_index) VALUES (?, ?, ?, ?, ?);', values)
+                    unspent_change += self.cursor.rowcount
+                    latest_leaf = e.leaf_index
+                for e in withdrawals:
+                    tx_hash       : str = e.tx_hash.to_0x_hex()
+                    nullifier_hash: str = e.nullifier_hash.to_0x_hex()
+                    self.cursor.execute('INSERT INTO t_event_withdraw(blk_num, tx_hash, nullifier_hash, recipient, fee) SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM t_event_withdraw WHERE tx_hash=? AND nullifier_hash=?);',
+                                        (e.blk_num, tx_hash, nullifier_hash, e.recipient, str(e.fee), tx_hash, nullifier_hash))
+                    unspent_change -= self.cursor.rowcount
+                self.cursor.execute('UPDATE t_info SET latest_blk_num=MAX(latest_blk_num, ?), latest_leaf_index=MAX(latest_leaf_index, ?), unspent_count=unspent_count + ?;',
+                                    (block_number, latest_leaf, unspent_change))
                 self.connection.commit()
                 succeed = True
             except Exception as e:
-                log.error(self.TAG, f'Insert exception, sql: {sql}, error: {e}')
                 self.connection.rollback()
+                log.error(self.TAG, f'Synchronized batch rolled back, error: {e}')
 
         return self.taskq.run_sync(Job('Insert', _)) and succeed
 
