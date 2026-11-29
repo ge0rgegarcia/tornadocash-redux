@@ -39,14 +39,18 @@ class Tornado(PoolPoller.Handler):
             """Called before an operation starts its next step."""
             pass
 
-    def __init__(self, chain: ChainID, symbol: Symbol, unit: TornadoUnit, connection: rpc.Interface | None = None,
-                 *, reader: ChainReader | None = None) -> None:
+    def __init__(self, chain: ChainID, symbol: Symbol, unit: TornadoUnit, wallet_conn: rpc.Interface | None = None,
+                 *, data_conn: rpc.Interface | None = None, reader: ChainReader | None = None) -> None:
         self.tag                : str                          = f'{__class__.__name__}'
         self.chain              : ChainID                      = chain
         self.symbol             : Symbol                       = symbol
         self.unit               : TornadoUnit                  = unit
-        self.connection         : rpc.Interface | None         = connection
-        self.external           : bool                         = connection is not None  # If True, the RPC connection is managed outside
+        self.wallet_conn        : rpc.Interface | None         = wallet_conn  # Wallet operations and contract calls
+        self.data_conn          : rpc.Interface | None         = data_conn
+        if self.data_conn is None and reader is not None:
+            self.data_conn = reader.data_conn
+        self.data_external      : bool                         = self.data_conn is not None
+        self.wallet_external    : bool                         = wallet_conn is not None  # If True, the RPC connection is managed outside
         self.initialized        : bool                         = False
         self.sync_only          : bool                         = False  # If True, only sync events; withdrawal is unavailable
         self.db                 : database.Interface           = database.create(database.Backend.SQLITE)
@@ -68,27 +72,40 @@ class Tornado(PoolPoller.Handler):
             deployment_abi: str = f.read()
         with open(config.ERC20_ABI_PATH, 'r') as f:
             erc20_abi: str = f.read()
-        if self.connection is None:
-            self.connection = rpc.Connection(self.chain, config.RPC_URLS[self.chain])
-            if not self.connection.start():
-                raise RuntimeError(f'Failed to start RPC connection for {self.chain}')
-        if reader is None:
-            reader = ChainReader(self.connection, expected_chain_id=self.chain.value)
-        self.poller             : PoolPoller                   = PoolPoller(self.chain, self.connection, reader=reader)
-        self.proxy_contract      = self.connection.get_contract(address=self.proxy_address, abi=proxy_abi)
-        self.deployment_contract = self.connection.get_contract(self.deployment_address, deployment_abi)
-        self.token_contract      = self.connection.get_contract(self.meta.token_address[self.symbol], erc20_abi) if SymbolType.ERC20 == get_symbol_type(self.symbol) else None
-        if rpc.is_error(self.proxy_contract):
-            raise RuntimeError(f'Failed to get proxy contract instance, RPC error: {self.proxy_contract.code.value}')
-        if rpc.is_error(self.deployment_contract):
-            raise RuntimeError(f'Failed to get deployment contract instance, RPC error: {self.deployment_contract.code.value}')
-        if rpc.is_error(self.token_contract):
-            raise RuntimeError(f'Failed to get token contract instance, RPC error: {self.deployment_contract.code.value}')
+        try:
+            if self.data_conn is None:
+                self.data_conn = rpc.Connection(self.chain, config.RPC_URLS[self.chain])
+            if self.wallet_conn is None:
+                self.wallet_conn = rpc.Connection(self.chain, config.RPC_URLS[self.chain])
+            for rpc_conn, rpc_external in ((self.data_conn, self.data_external), (self.wallet_conn, self.wallet_external)):
+                if not rpc_external and not rpc_conn.start():
+                    raise RuntimeError(f'Failed to start RPC connection for {self.chain}')
+            if reader is None:
+                reader = ChainReader(self.data_conn, expected_chain_id=self.chain.value)
+            elif reader.data_conn is not self.data_conn:
+                raise ValueError('The chain reader must use the data RPC connection.')
+            self.poller             : PoolPoller                   = PoolPoller(self.chain, self.data_conn, reader=reader)
+            self.proxy_contract      = self.wallet_conn.get_contract(address=self.proxy_address, abi=proxy_abi)
+            self.deployment_contract = self.wallet_conn.get_contract(self.deployment_address, deployment_abi)
+            self.token_contract      = self.wallet_conn.get_contract(self.meta.token_address[self.symbol], erc20_abi) if SymbolType.ERC20 == get_symbol_type(self.symbol) else None
+            if rpc.is_error(self.proxy_contract):
+                raise RuntimeError(f'Failed to get proxy contract instance, RPC error: {self.proxy_contract.code.value}')
+            if rpc.is_error(self.deployment_contract):
+                raise RuntimeError(f'Failed to get deployment contract instance, RPC error: {self.deployment_contract.code.value}')
+            if rpc.is_error(self.token_contract):
+                raise RuntimeError(f'Failed to get token contract instance, RPC error: {self.deployment_contract.code.value}')
+        except BaseException:
+            self._stop_connections()
+            raise
 
     def __del__(self):
-        if not self.external:
-            if self.connection.started():
-                self.connection.stop()
+        self._stop_connections()
+
+    def _stop_connections(self) -> None:
+        for conn_attr, external_attr in (('wallet_conn', 'wallet_external'), ('data_conn', 'data_external')):
+            rpc_conn: rpc.Interface | None = getattr(self, conn_attr, None)
+            if rpc_conn is not None and not getattr(self, external_attr, True) and rpc_conn.started():
+                rpc_conn.stop()
 
     '''
     Initialize Tornado instance
@@ -100,14 +117,15 @@ class Tornado(PoolPoller.Handler):
                 return self._init_tree()
             log.debug(self.tag, 'init() already initialized')
             return True
-        # Start RPC connection
-        if not self.external:
-            if not self.connection.start():
-                log.error(self.tag, f'Failed to start RPC connection for {self.chain}')
+        # Start the data and wallet connections independently.
+        for rpc_conn, rpc_external in ((self.data_conn, self.data_external), (self.wallet_conn, self.wallet_external)):
+            if not rpc_external:
+                if not rpc_conn.start():
+                    log.error(self.tag, f'Failed to start RPC connection for {self.chain}')
+                    return False
+            elif not rpc_conn.started():
+                log.error(self.tag, 'The external RPC connection is not started')
                 return False
-        elif not self.connection.started():
-            log.error(self.tag, 'The external RPC connection is not started')
-            return False
         # Open database
         if not self.db.open(self.chain, self.symbol, self.unit):
             log.error(self.tag, f'Opening database failed for {self.chain}_{self.unit}{self.symbol}')
@@ -153,18 +171,14 @@ class Tornado(PoolPoller.Handler):
         return True
 
     def un_init(self) -> None:
-        if not self.initialized:
-            log.debug(self.tag, 'un_init() already un-initialized')
-            return
         log.debug(self.tag, 'un_init() shutting down')
-        self.initialized = False
-        if self.poller.is_started():
-            self.poller.stop()
-        self.poller.remove_all_handlers()
-        self.db.close()
-        if not self.external:
-            if self.connection.started():
-                self.connection.stop()
+        if self.initialized:
+            self.initialized = False
+            if self.poller.is_started():
+                self.poller.stop()
+            self.poller.remove_all_handlers()
+            self.db.close()
+        self._stop_connections()
         self.tree = None
         self.sync_only = False
         log.debug(self.tag, 'un_init() done')
@@ -225,7 +239,7 @@ class Tornado(PoolPoller.Handler):
     def approve_tx(self, address: ChecksumAddress, nonce: Nonce | rpc.Error | None = None) -> TxParams | rpc.Error | None:
         if nonce is None:
             self._progress('Fetching approval transaction nonce')
-            nonce = self.connection.nonce(address)
+            nonce = self.wallet_conn.nonce(address)
             if rpc.is_error(nonce):
                 log.error(self.tag, f'approve_tx(), failed to get nonce, RPC error: {nonce.code.value}')
                 return None
@@ -249,13 +263,13 @@ class Tornado(PoolPoller.Handler):
     # @return   HexBytes of transaction hash on success, None if failed
     def approve(self, key: Key, nonce: Nonce | rpc.Error | None = None) -> HexBytes | None:
         if nonce is None:
-            nonce = self.connection.nonce(key.eth_address())
+            nonce = self.wallet_conn.nonce(key.eth_address())
             if rpc.is_error(nonce):
                 log.error(self.tag, f'approve(), failed to get nonce, RPC error: {nonce.code.value}')
                 return None
         # Build
         built_tx: TxParams | rpc.Error | None = self.approve_tx(key.eth_address(), nonce)
-        tx_hash = wallet.send(self.connection, built_tx, key, self.tag, 'approve()')
+        tx_hash = wallet.send(self.wallet_conn, built_tx, key, self.tag, 'approve()')
         if tx_hash is None:
             return None
         # Wait for the allowance to be updated
@@ -284,7 +298,7 @@ class Tornado(PoolPoller.Handler):
     def deposit_tx(self, commitment: HexBytes, from_address: ChecksumAddress, nonce: Nonce | rpc.Error | None = None) -> TxParams | rpc.Error | None:
         if nonce is None:
             self._progress('Fetching deposit transaction nonce')
-            nonce = self.connection.nonce(from_address)
+            nonce = self.wallet_conn.nonce(from_address)
             if rpc.is_error(nonce):
                 log.error(self.tag, f'deposit_tx(from={from_address}), failed to get nonce, RPC error: {nonce.code.value}')
                 return None
@@ -308,7 +322,7 @@ class Tornado(PoolPoller.Handler):
     # @return   HexBytes of transaction hash on success, None if failed
     def deposit(self, commitment: HexBytes, key: Key, nonce: Nonce | rpc.Error | None = None) -> HexBytes | None:
         if nonce is None:
-            nonce = self.connection.nonce(key.eth_address())
+            nonce = self.wallet_conn.nonce(key.eth_address())
             if rpc.is_error(nonce):
                 log.error(self.tag, f'deposit(from={key.eth_address()}), failed to get nonce, RPC error: {nonce.code.value}')
                 return None
@@ -328,7 +342,7 @@ class Tornado(PoolPoller.Handler):
             nonce += 1
         # Build
         built_tx: TxParams | rpc.Error | None = self.deposit_tx(commitment, key.eth_address(), nonce)
-        tx_hash = wallet.send(self.connection, built_tx, key, self.tag,
+        tx_hash = wallet.send(self.wallet_conn, built_tx, key, self.tag,
                               f'deposit(from={key.eth_address()})')
         if tx_hash is None:
             return None
@@ -392,7 +406,7 @@ class Tornado(PoolPoller.Handler):
                     refund: Wei = Wei(0)) -> TxParams | rpc.Error | None:
         if nonce is None:
             self._progress('Fetching withdrawal transaction nonce')
-            nonce = self.connection.nonce(withdrawer)
+            nonce = self.wallet_conn.nonce(withdrawer)
             if rpc.is_error(nonce):
                 log.error(self.tag, f'withdraw_tx(withdrawer={withdrawer}, recipient={recipient}), failed to get withdrawer nonce, RPC error: {nonce.code.value}')
                 return None
@@ -453,7 +467,7 @@ class Tornado(PoolPoller.Handler):
             quote = relayer.quote(relayer_url, recipient, chain=self.chain, symbol=self.symbol, unit=self.unit,
                                   deployment_address=self.deployment_address, total_wei=total_wei,
                                   decimals=self.meta.decimals[self.symbol], refund=refund,
-                                  get_gas_price=self.connection.gas_price, tag=self.tag, on_progress=self._progress)
+                                  get_gas_price=self.wallet_conn.gas_price, tag=self.tag, on_progress=self._progress)
             if quote is None:
                 return None
             relayer_address, relayer_fee = quote
@@ -474,13 +488,13 @@ class Tornado(PoolPoller.Handler):
 
         # Otherwise, make withdrawal directly
         if nonce is None:
-            nonce = self.connection.nonce(key.eth_address())
+            nonce = self.wallet_conn.nonce(key.eth_address())
             if rpc.is_error(nonce):
                 log.error(self.tag, f'withdraw(withdrawer={key.eth_address()}, recipient={recipient}), failed to get withdrawer nonce, RPC error: {nonce.code.value}')
                 return None
         # Build
         built_tx: TxParams | rpc.Error | None = self.withdraw_tx(note, key.eth_address(), recipient, merkle_proof, zk_proof, nonce, refund)
-        tx_hash = wallet.send(self.connection, built_tx, key, self.tag,
+        tx_hash = wallet.send(self.wallet_conn, built_tx, key, self.tag,
                               f'withdraw(withdrawer={key.eth_address()}, recipient={recipient})')
         if tx_hash is None:
             return None

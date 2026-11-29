@@ -374,19 +374,19 @@ def sync_events(chain: ChainID, symbol: Symbol, unit: TornadoUnit, keep: bool) -
 
 
 def sync_all_events(keep: bool) -> None:
-    connections: dict[ChainID, rpc.Interface] = {}
-    instances  : list[Tornado]                = []
+    data_conns: dict[ChainID, rpc.Interface] = {}
+    instances : list[Tornado]                = []
     try:
         for chain, metadata in helper_func.load_metadata().items():
-            connection: rpc.Interface = rpc.Connection(chain, config.RPC_URLS[chain])
-            connections[chain] = connection
-            if not connection.start():
+            data_conn: rpc.Interface = rpc.Connection(chain, config.RPC_URLS[chain])
+            data_conns[chain] = data_conn
+            if not data_conn.start():
                 log.error(tag, f'Failed to connect to RPC for {chain_to_string(chain)}')
                 return
-            reader: ChainReader = ChainReader(connection, expected_chain_id=chain.value)
+            reader: ChainReader = ChainReader(data_conn, expected_chain_id=chain.value)
             for symbol, units in metadata.deployment.items():
                 for unit in units:
-                    tornado: Tornado = Tornado(chain, symbol, unit, connection, reader=reader)
+                    tornado: Tornado = Tornado(chain, symbol, unit, data_conn=data_conn, reader=reader)
                     instances.append(tornado)
                     if not tornado.init(sync_only=True):
                         log.error(tag, f'Failed to initialize {chain_to_string(chain)}@{unit.value}{symbol.value.upper()}')
@@ -397,8 +397,8 @@ def sync_all_events(keep: bool) -> None:
     finally:
         for tornado in instances:
             tornado.un_init()
-        for connection in connections.values():
-            connection.stop()
+        for data_conn in data_conns.values():
+            data_conn.stop()
 
 
 def _save_deposit_note(tornado: Tornado, note: Note, index: int | None = None) -> str | None:
@@ -442,7 +442,7 @@ def _deposit(key: Key, tornado: Tornado, invoice: HexBytes | None = None) -> Hex
     return tx_hash
 
 
-def _wait_batch_receipt(connection: rpc.Interface, tx_hash: HexBytes, operation: str,
+def _wait_batch_receipt(wallet_conn: rpc.Interface, tx_hash: HexBytes, operation: str,
                         recipient: ChecksumAddress | None = None, *, timeout: int | None = None) -> TxReceipt | None:
     deadline = monotonic() + timeout if timeout is not None else None
     log.info(tag, f'Wait 15 seconds for {operation.lower()} transaction to be mined ...')
@@ -455,7 +455,7 @@ def _wait_batch_receipt(connection: rpc.Interface, tx_hash: HexBytes, operation:
         helper_func.wait(Second(delay))
         if deadline is not None and monotonic() >= deadline:
             break
-        receipt: TxReceipt | rpc.Error = connection.transaction_receipt(tx_hash)
+        receipt: TxReceipt | rpc.Error = wallet_conn.transaction_receipt(tx_hash)
         if rpc.is_error(receipt):
             log.warn(tag, f'Wait 5 seconds for {operation.lower()} transaction to be mined, RPC error: {receipt.code.value}')
         elif receipt is not None and receipt['blockNumber'] is not None:
@@ -481,7 +481,7 @@ def _approve_batch(deposits: list[tuple[Tornado, HexBytes]], key: Key,
     for symbol in symbols:
         transaction = batch_tx.approve_tx(deposits, account, symbol, depositor=depositor)
         tx_hash: HexBytes | None = batch_tx.send(first, transaction, key)
-        if tx_hash is None or not _wait_batch_receipt(first.connection, tx_hash, 'Approval', timeout=BATCH_RECEIPT_TIMEOUT):
+        if tx_hash is None or not _wait_batch_receipt(first.wallet_conn, tx_hash, 'Approval', timeout=BATCH_RECEIPT_TIMEOUT):
             return False
     return True
 
@@ -543,13 +543,13 @@ def deposit_batch(key: Key, batch: str) -> None:
         log.error(tag, lines)
         return None
     # Create and start RPC connections
-    connections: dict[ChainID, rpc.Interface] = {}
+    wallet_conns: dict[ChainID, rpc.Interface] = {}
     for chain in parsed.keys():
         if chain not in config.RPC_URLS:
             log.error(tag, f'No RPC URL configured for chain: {chain_to_string(chain)}')
             return None
-        connections[chain] = rpc.Connection(chain, config.RPC_URLS[chain])
-        if not connections[chain].start():
+        wallet_conns[chain] = rpc.Connection(chain, config.RPC_URLS[chain])
+        if not wallet_conns[chain].start():
             log.error(tag, f'Failed to connect to RPC for {chain_to_string(chain)}')
             return None
     # One deposit transaction per chain
@@ -561,7 +561,7 @@ def deposit_batch(key: Key, batch: str) -> None:
             try:
                 for symbol, v1 in v0.items():
                     for unit, count in v1.items():
-                        tornado: Tornado = Tornado(chain, symbol, unit, connections[chain])
+                        tornado: Tornado = Tornado(chain, symbol, unit, wallet_conns[chain])
                         instances.append(tornado)
                         if not tornado.init(sync_only=True):
                             return
@@ -583,7 +583,7 @@ def deposit_batch(key: Key, batch: str) -> None:
                     tx_hash: HexBytes | None = batch_tx.send(deposits[0][0], transaction, key)
                     if tx_hash is None:
                         return
-                    receipt = _wait_batch_receipt(connections[chain], tx_hash, 'Deployment', timeout=BATCH_RECEIPT_TIMEOUT)
+                    receipt = _wait_batch_receipt(wallet_conns[chain], tx_hash, 'Deployment', timeout=BATCH_RECEIPT_TIMEOUT)
                     if receipt is None:
                         return
                     if not Web3.is_address(receipt.get('contractAddress')):
@@ -600,7 +600,7 @@ def deposit_batch(key: Key, batch: str) -> None:
                 for backup_path in backups:
                     log.info(tag, f'IMPORTANT: Note backup saved to {backup_path}', log.Color.YELLOW, log.Style.BOLD)
                 timeout = BATCH_RECEIPT_TIMEOUT if depositor is not None else None
-                if not _wait_batch_receipt(connections[chain], tx_hash, 'Deposit', timeout=timeout):
+                if not _wait_batch_receipt(wallet_conns[chain], tx_hash, 'Deposit', timeout=timeout):
                     return
             finally:
                 for tornado in instances:
@@ -610,8 +610,8 @@ def deposit_batch(key: Key, batch: str) -> None:
     except (ValueError, RuntimeError) as e:
         log.error(tag, f'deposit_batch() failed: {e}')
     finally:
-        for conn in connections.values():
-            conn.stop()
+        for wallet_conn in wallet_conns.values():
+            wallet_conn.stop()
 
 
 def withdraw(note_text: str, recipient: ChecksumAddress, key_or_relayer: Key | str) -> None:
@@ -649,27 +649,35 @@ def withdraw_batch(notes_text: str, recipient: ChecksumAddress, key_or_relayer: 
         if unit not in parsed[chain][symbol]:
             parsed[chain][symbol][unit] = []
         parsed[chain][symbol][unit].append(note)
-    connections: dict[ChainID, rpc.Interface] = {}
+    wallet_conns: dict[ChainID, rpc.Interface] = {}
+    data_conns  : dict[ChainID, rpc.Interface] = {}
     try:
         for chain in parsed:
             if chain not in config.RPC_URLS:
                 log.error(tag, f'No RPC URL configured for chain: {chain_to_string(chain)}')
                 return
-            connection: rpc.Interface = rpc.Connection(chain, config.RPC_URLS[chain])
-            connections[chain] = connection
-            if not connection.start():
+            wallet_conn: rpc.Interface = rpc.Connection(chain, config.RPC_URLS[chain])
+            wallet_conns[chain] = wallet_conn
+            if not wallet_conn.start():
                 log.error(tag, f'Failed to connect to RPC for {chain_to_string(chain)}')
                 return
 
+            data_conn: rpc.Interface = rpc.Connection(chain, config.RPC_URLS[chain])
+            data_conns[chain] = data_conn
+            if not data_conn.start():
+                log.error(tag, f'Failed to connect to data RPC for {chain_to_string(chain)}')
+                return
+
         for chain, symbols in parsed.items():
-            connection = connections[chain]
-            reader   : ChainReader                      = ChainReader(connection, expected_chain_id=chain.value)
+            wallet_conn: rpc.Interface = wallet_conns[chain]
+            data_conn  : rpc.Interface = data_conns[chain]
+            reader   : ChainReader                      = ChainReader(data_conn, expected_chain_id=chain.value)
             instances: list[Tornado]                    = []
             groups   : list[tuple[Tornado, list[Note]]] = []
             try:
                 for symbol, units in symbols.items():
                     for unit, notes in units.items():
-                        tornado: Tornado = Tornado(chain, symbol, unit, connection, reader=reader)
+                        tornado: Tornado = Tornado(chain, symbol, unit, wallet_conn, data_conn=data_conn, reader=reader)
                         instances.append(tornado)
                         if not tornado.init(sync_only=False):
                             if isinstance(key_or_relayer, Key):
@@ -685,7 +693,7 @@ def withdraw_batch(notes_text: str, recipient: ChecksumAddress, key_or_relayer: 
                     withdrawals: list[tuple[Tornado, Note]]  = [(tornado, note) for tornado, notes in groups for note in notes]
                     transaction: TxParams | rpc.Error | None = batch_tx.withdraw_tx(withdrawals, key_or_relayer.eth_address(), recipient)
                     tx_hash    : HexBytes | None             = batch_tx.send(withdrawals[0][0], transaction, key_or_relayer)
-                    if tx_hash is None or not _wait_batch_receipt(connection, tx_hash, 'Withdraw', recipient):
+                    if tx_hash is None or not _wait_batch_receipt(wallet_conn, tx_hash, 'Withdraw', recipient):
                         return
                 else:
                     with _running_sync(pools) as finish:
@@ -697,7 +705,7 @@ def withdraw_batch(notes_text: str, recipient: ChecksumAddress, key_or_relayer: 
                             for note in notes:
                                 tx_hash = tornado.withdraw(note, recipient, key_or_relayer)
                                 if tx_hash is not None:
-                                    _wait_batch_receipt(connection, tx_hash, 'Withdraw', recipient)
+                                    _wait_batch_receipt(wallet_conn, tx_hash, 'Withdraw', recipient)
             finally:
                 for tornado in instances:
                     tornado.un_init()
@@ -706,8 +714,8 @@ def withdraw_batch(notes_text: str, recipient: ChecksumAddress, key_or_relayer: 
     except ValueError as error:
         log.error(tag, f'withdraw_batch() failed: {error}')
     finally:
-        for connection in connections.values():
-            connection.stop()
+        for rpc_conn in (*wallet_conns.values(), *data_conns.values()):
+            rpc_conn.stop()
 
 
 def create_note(chain: ChainID, symbol: Symbol, unit: TornadoUnit) -> None:

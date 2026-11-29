@@ -33,7 +33,7 @@ def _first(items: list[tuple[Tornado, Any]]) -> Tornado:
 
 def _contract(tornado: Tornado, address: ChecksumAddress, path: str) -> Contract | rpc.Error:
     with open(path) as source:
-        return tornado.connection.get_contract(address, source.read())
+        return tornado.wallet_conn.get_contract(address, source.read())
 
 
 def _needs_more_gas(contract: Contract, method: str, args: tuple, params: TxParams) -> bool:
@@ -59,7 +59,7 @@ def _build(tornado: Tornado, contract: Contract | rpc.Error, method: str | None,
         return None
     if nonce is None:
         tornado._progress('Fetching batch transaction nonce')
-        nonce = tornado.connection.nonce(account, block='pending')
+        nonce = tornado.wallet_conn.nonce(account, block='pending')
         if rpc.is_error(nonce):
             log.error('Batch', f'{name}(), failed to get nonce, RPC error: {nonce.code.value}')
             return None
@@ -103,7 +103,7 @@ def deploy_tx(deposits: list[tuple[Tornado, HexBytes]], account: ChecksumAddress
         raise ValueError('This batch does not need a batch contract.')
     mixed = any(helper_func.get_symbol_type(tornado.symbol) == SymbolType.NATIVE for tornado, _ in deposits)
     abi, bytecode = compiler.batch_depositor_artifact(Path(config.BATCH_CONTRACTS_PATH), mixed, first._progress)
-    contract = first.connection.get_contract(None, abi, bytecode=bytecode)
+    contract = first.wallet_conn.get_contract(None, abi, bytecode=bytecode)
     return _build(first, contract, None, (first.proxy_address,), account, nonce)
 
 
@@ -138,7 +138,7 @@ def deposit_tx(deposits: list[tuple[Tornado, HexBytes]], account: ChecksumAddres
             calls.append((tornado.proxy_address, False, amount, data))
     if erc20:
         abi, _ = compiler.batch_depositor_artifact(Path(config.BATCH_CONTRACTS_PATH), bool(value), first._progress)
-        contract = first.connection.get_contract(depositor, abi)
+        contract = first.wallet_conn.get_contract(depositor, abi)
         if not rpc.is_error(contract):
             executed = rpc.contract_call(contract, 'executed')
             if rpc.is_error(executed):
@@ -176,7 +176,7 @@ def withdraw_tx(withdrawals: list[tuple[Tornado, Note]], account: ChecksumAddres
 
 
 def send(tornado: Tornado, transaction: TxParams | rpc.Error | None, key: Key) -> HexBytes | None:
-    result = wallet.send(tornado.connection, transaction, key, 'Batch', log_signed_hash=True)
+    result = wallet.send(tornado.wallet_conn, transaction, key, 'Batch', log_signed_hash=True)
     if result is None:
         return None
     log.info('Batch', f'Transaction submitted, tx hash: {result.to_0x_hex()}')

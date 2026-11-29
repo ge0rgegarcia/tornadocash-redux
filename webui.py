@@ -109,10 +109,11 @@ class Counters(Tornado.Handler):
 class Backend:
 
     def __init__(self, chains: set[ChainID]) -> None:
-        self.metadata   : dict[ChainID, Metadata]       = helper_func.load_metadata()
-        self.instances  : dict[str, Instance]           = {}
-        self.connections: dict[ChainID, rpc.Connection] = {}
-        self.stopping   : bool                          = False
+        self.metadata    : dict[ChainID, Metadata]       = helper_func.load_metadata()
+        self.instances   : dict[str, Instance]           = {}
+        self.data_conns  : dict[ChainID, rpc.Connection] = {}
+        self.wallet_conns: dict[ChainID, rpc.Connection] = {}
+        self.stopping    : bool                          = False
         for chain, meta in self.metadata.items():
             if chain not in chains:
                 continue
@@ -126,13 +127,23 @@ class Backend:
         async def start_chain(chain: ChainID) -> None:
             items: list[Instance] = [item for item in self.instances.values() if item.chain == chain]
             try:
+                if self.stopping:
+                    return
                 for item in items:
                     item.phase = 'connecting'
-                connection: rpc.Connection = rpc.Connection(chain, config.RPC_URLS[chain])
-                self.connections[chain] = connection
-                if not await asyncio.to_thread(connection.start):
+                data_conn: rpc.Connection = rpc.Connection(chain, config.RPC_URLS[chain])
+                self.data_conns[chain] = data_conn
+                if not await asyncio.to_thread(data_conn.start):
                     raise RuntimeError('RPC connection failed to start')
-                reader: ChainReader = ChainReader(connection, expected_chain_id=chain.value)
+                if self.stopping:
+                    return
+                wallet_conn: rpc.Connection = rpc.Connection(chain, config.RPC_URLS[chain])
+                self.wallet_conns[chain] = wallet_conn
+                if not await asyncio.to_thread(wallet_conn.start):
+                    raise RuntimeError('Wallet RPC connection failed to start')
+                if self.stopping:
+                    return
+                reader: ChainReader = ChainReader(data_conn, expected_chain_id=chain.value)
                 await asyncio.gather(*(asyncio.to_thread(self._start, item, reader) for item in items))
             except Exception:
                 message: str = 'RPC initialization failed.'
@@ -150,8 +161,9 @@ class Backend:
             try:
                 item.phase = 'initializing'
                 chain     : ChainID        = item.chain
-                connection: rpc.Connection = self.connections[chain]
-                tornado = Tornado(chain, item.symbol, item.unit, connection, reader=reader)
+                data_conn  : rpc.Connection = self.data_conns[chain]
+                wallet_conn: rpc.Connection = self.wallet_conns[chain]
+                tornado = Tornado(chain, item.symbol, item.unit, wallet_conn, data_conn=data_conn, reader=reader)
                 if not tornado.init(sync_only=True):
                     raise RuntimeError('Could not initialize database.')
                 totals: tuple[int, int] | None = tornado.db.get_event_counts()
@@ -471,14 +483,14 @@ class Backend:
         if not re.fullmatch(r'0x[0-9a-fA-F]{64}', tx_hash):
             raise ValueError('Invalid transaction hash.')
         tornado: Tornado = item.tornado
-        result = tornado.connection.transaction_receipt(HexBytes(tx_hash))
+        result = tornado.wallet_conn.transaction_receipt(HexBytes(tx_hash))
         check_cancelled()
         if rpc.is_error(result):
             if result.code == rpc.ErrorCode.TX_HASH_NOT_FOUND:
                 return {'status': 'pending'}
             raise RuntimeError(f'Receipt RPC error: {result.code.value}.')
         if expected is not None:
-            actual = tornado.connection.transaction(HexBytes(tx_hash))
+            actual = tornado.wallet_conn.transaction(HexBytes(tx_hash))
             check_cancelled()
             if rpc.is_error(actual) or actual is None or actual.get('blockHash') != result.get('blockHash'):
                 raise RuntimeError('Could not verify the confirmed transaction. Retry the receipt check.')
@@ -586,8 +598,14 @@ class Backend:
             raise RuntimeError('Relayer withdrawal failed. Check backend logs.')
         return {'hash': HexBytes(tx_hash).to_0x_hex()}
 
-    async def close(self) -> None:
+    def request_stop(self) -> None:
         self.stopping = True
+        # Release queued RPC callers before waiting for pollers and database transactions.
+        for rpc_conn in (*self.data_conns.values(), *self.wallet_conns.values()):
+            rpc_conn.request_stop()
+
+    async def close(self) -> None:
+        self.request_stop()
 
         def close_instance(item: Instance) -> None:
             with item.lock:
@@ -596,7 +614,7 @@ class Backend:
 
         errors: list[Any] = await asyncio.gather(*(asyncio.to_thread(close_instance, item) for item in self.instances.values()),
                                                 return_exceptions=True)
-        errors += await asyncio.gather(*(asyncio.to_thread(connection.stop) for connection in self.connections.values()),
+        errors += await asyncio.gather(*(asyncio.to_thread(rpc_conn.stop) for rpc_conn in (*self.data_conns.values(), *self.wallet_conns.values())),
                                        return_exceptions=True)
         for error in errors:
             if isinstance(error, Exception):
@@ -695,9 +713,16 @@ async def run() -> None:
     http   : ThreadingHTTPServer | None = None
     stop   : asyncio.Event             = asyncio.Event()
     loop   : asyncio.AbstractEventLoop = asyncio.get_running_loop()
+
+    def request_stop() -> None:
+        if not stop.is_set():
+            backend.request_stop()
+            log.info('WebUI', 'Shutting down; waiting for active RPC requests and database writes to finish.')
+            stop.set()
+
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
-            loop.add_signal_handler(sig, stop.set)
+            loop.add_signal_handler(sig, request_stop)
         except NotImplementedError:  # Windows uses asyncio.run's KeyboardInterrupt handling.
             pass
     startup: asyncio.Task[None] | None = None
@@ -713,6 +738,7 @@ async def run() -> None:
             startup = asyncio.create_task(backend.start())
             await stop.wait()
     finally:
+        request_stop()
         if http:
             await asyncio.to_thread(http.shutdown)
             http.server_close()
@@ -721,6 +747,7 @@ async def run() -> None:
                 await startup
         finally:
             await backend.close()
+            log.info('WebUI', 'Shutdown complete.')
 
 
 if __name__ == '__main__':

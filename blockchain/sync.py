@@ -169,20 +169,20 @@ class _Pool:
 class ChainReader:
     """Share block and log reads across pools on one chain."""
 
-    def __init__(self, connection: rpc.Interface, *, head_max_age: float = 60,
+    def __init__(self, data_conn: rpc.Interface, *, head_max_age: float = 60,
                  expected_chain_id: int | None = None) -> None:
-        self.connection        : rpc.Interface                = connection
-        self.head_max_age      : float                        = head_max_age
-        self._expected_chain_id: int | None                   = expected_chain_id
-        self._pools            : dict[ChecksumAddress, _Pool] = {}
-        self._head             : _Head | None                 = None
+        self.data_conn         : rpc.Interface                                    = data_conn
+        self.head_max_age      : float                                            = head_max_age
+        self._expected_chain_id: int | None                                       = expected_chain_id
+        self._pools            : dict[ChecksumAddress, _Pool]                     = {}
+        self._head             : _Head | None                                     = None
 
-        self._pools_lock  : threading.Lock = threading.Lock()
-        self._head_lock   : threading.Lock = threading.Lock()
-        self._logs_lock   : threading.Lock = threading.Lock()
-        self._request_lock: threading.Lock = threading.Lock()
+        self._pools_lock       : threading.Lock                                   = threading.Lock()
+        self._head_lock        : threading.Lock                                   = threading.Lock()
+        self._logs_lock        : threading.Lock                                   = threading.Lock()
+        self._request_lock     : threading.Lock                                   = threading.Lock()
 
-        self._failed_requests: dict[LogRequest | None, tuple[float, rpc.Error]] = {}
+        self._failed_requests  : dict[LogRequest | None, tuple[float, rpc.Error]] = {}
 
     def register(self, contract: ChecksumAddress, start: int) -> None:
         with self._pools_lock:
@@ -215,14 +215,14 @@ class ChainReader:
 
             def read_head() -> int | rpc.Error:
                 if self._expected_chain_id is not None:
-                    remote_chain: int | rpc.Error = self.connection.remote_chain_id()
+                    remote_chain: int | rpc.Error = self.data_conn.remote_chain_id()
                     if rpc.is_error(remote_chain):
                         return remote_chain
                     if remote_chain != self._expected_chain_id:
                         return rpc.Error(rpc.ErrorCode.RPC_CHAIN_MISMATCH, (),
                                          f'RPC reports chain ID {remote_chain}, expected {self._expected_chain_id}.')
                     self._expected_chain_id = None
-                result: int | rpc.Error | None = self.connection.latest_block_number()
+                result: int | rpc.Error | None = self.data_conn.latest_block_number()
                 if rpc.is_error(result):
                     return result
                 if type(result) is not int or result < 0:
@@ -279,7 +279,7 @@ class ChainReader:
         address_filter: rpc.LogAddresses = addresses[0] if len(addresses) == 1 else addresses
 
         def read_logs() -> dict[str, Logs] | rpc.Error:
-            result: Logs | rpc.Error | None = self.connection.log_receipt(address_filter, start, end, [list(topics)])
+            result: Logs | rpc.Error | None = self.data_conn.log_receipt(address_filter, start, end, [list(topics)])
             if rpc.is_error(result):
                 return result
             if not isinstance(result, list):
@@ -359,13 +359,13 @@ class PoolPoller(object):
             """Called when the latest block number is updated."""
             pass
 
-    def __init__(self, chain: ChainID, connection: rpc.Interface | None = None, poll_interval: float | None = None,
+    def __init__(self, chain: ChainID, data_conn: rpc.Interface | None = None, poll_interval: float | None = None,
                  reader: ChainReader | None = None) -> None:
         self.tag           : str                      = f'{__class__.__name__}@{upper_first_char(chain_to_string(chain))}'
         self.off           : bool                     = True
         self.chain         : ChainID                  = chain
-        self.connection    : rpc.Interface | None     = connection  # If True, the RPC connection is managed outside
-        self.external      : bool                     = connection is not None
+        self.data_conn     : rpc.Interface | None     = data_conn  # If True, the RPC connection is managed outside
+        self.data_external : bool                     = data_conn is not None
         self.reader        : ChainReader | None       = reader
         self.meta          : Metadata                 = helper_func.load_metadata()[chain]
         self.contract      : ChecksumAddress | None   = None
@@ -384,8 +384,8 @@ class PoolPoller(object):
         self.refresh_needed: bool                     = False
         self.deposits      : int                      = 0
         self.withdrawals   : int                      = 0
-        if self.connection is None:
-            self.connection = rpc.Connection(self.chain, config.RPC_URLS[self.chain])
+        if self.data_conn is None:
+            self.data_conn = rpc.Connection(self.chain, config.RPC_URLS[self.chain])
 
     '''
     Start polling
@@ -399,11 +399,11 @@ class PoolPoller(object):
             return False
         if self.worker is not None:
             self.stop()
-        if not self.external:
-            if not self.connection.start():
+        if not self.data_external:
+            if not self.data_conn.start():
                 log.error(self.tag, f'Failed to start RPC connection for {self.chain}')
                 return False
-        elif not self.connection.started():
+        elif not self.data_conn.started():
             log.error(self.tag, 'The external RPC connection is not started')
             return False
         registered: bool = False
@@ -432,8 +432,8 @@ class PoolPoller(object):
                 self.contract = None
                 self.worker   = None
                 self.cond.notify_all()
-            if not self.external:
-                self.connection.stop()
+            if not self.data_external:
+                self.data_conn.stop()
             raise
         log.debug(self.tag, f'start(contract={contract}, start_block={start_block}, events={[e.event_name() for e in self.events]})')
         return True
@@ -447,9 +447,9 @@ class PoolPoller(object):
             self.off = True
             self.cond.notify_all()
         self.worker.join()
-        if not self.external:
-            if self.connection.started():
-                self.connection.stop()
+        if not self.data_external:
+            if self.data_conn.started():
+                self.data_conn.stop()
         self.worker   = None
         self.contract = None
         log.debug(self.tag, 'stop() done')
@@ -538,8 +538,8 @@ class PoolPoller(object):
                 if self.reader is not None:
                     self.reader.unregister(ChecksumAddress(self.contract))
             finally:
-                if not self.external and self.connection.started():
-                    self.connection.stop()
+                if not self.data_external and self.data_conn.started():
+                    self.data_conn.stop()
 
     def _wait_to_retry(self, error: rpc.Error, operation: str) -> None:
         with self.cond:
@@ -566,7 +566,7 @@ class PoolPoller(object):
                     self.activity       = PoolPoller.Activity.FETCHING_HEAD
                     refresh             = refresh or self.refresh_needed
                     self.refresh_needed = False
-                latest = reader.latest_block_number(contract, refresh) if reader is not None else self.connection.latest_block_number()
+                latest = reader.latest_block_number(contract, refresh) if reader is not None else self.data_conn.latest_block_number()
                 if not rpc.is_error(latest):
                     if type(latest) is int and latest >= 0:
                         break
@@ -619,7 +619,7 @@ class PoolPoller(object):
                         if reader is not None:
                             result = reader.get_logs(contract, chunk[0], chunk[1], group)
                         else:
-                            result = self.connection.log_receipt(contract, chunk[0], chunk[1], list(group))
+                            result = self.data_conn.log_receipt(contract, chunk[0], chunk[1], list(group))
                         if isinstance(result, list):
                             with self.cond:
                                 self.error    = None

@@ -300,12 +300,17 @@ class Connection(Interface):
     def started(self) -> bool:
         return not self.turn_off
 
+    def request_stop(self) -> None:
+        with self.condition:
+            self.turn_off = True
+            self.condition.notify_all()
+
     def stop(self) -> None:
-        if self.turn_off:
+        self.request_stop()
+        if self.worker is None:
             log.debug(self.TAG, f'stop({self}) already stopped')
             return
         log.debug(self.TAG, f'stop({self}) shutting down')
-        self.turn_off = True
         self.worker.join()
         self.worker = None
         self.w3 = None
@@ -469,40 +474,35 @@ class Connection(Interface):
         self.run_async(_, signature, call_param, callback)
 
     def work_loop(self) -> None:
-        while not self.turn_off:
+        while True:
             with self.condition:
-                while 0 == len(self.tasks) and not self.turn_off:
-                    try:
-                        self.condition.wait(0.1)
-                    except KeyboardInterrupt:
-                        pass
-                for task in self.tasks:
-                    task()
-                self.tasks.clear()
+                self.condition.wait_for(lambda: self.tasks or self.turn_off)
+                if not self.tasks:
+                    break
+                task: Callable = self.tasks.pop(0)
+            task()
 
     def run_sync(self, action: Callable, signature: str, call_param: tuple[Any, ...]) -> Any:
-        result    : Any             = None
-        done      : bool            = False
+        result    : Any             = Error(ErrorCode.RPC_NOT_STARTED, call_param)
         done_event: threading.Event = threading.Event()
 
         def task() -> None:
             nonlocal result
-            nonlocal done
-            nonlocal done_event
-            while not self.turn_off:
-                try:
-                    result = action()
-                except Exception as e:
-                    result = _provider_error(e, call_param)
-                    lines: list[str] = [f'{signature} raised {type(e)} exception, {result.code.value}']
-                    log.debug(self.TAG, lines)
-                break
-            done = True
-            done_event.set()
+            try:
+                if not self.turn_off:
+                    try:
+                        result = action()
+                    except Exception as e:
+                        result = _provider_error(e, call_param)
+                        log.debug(self.TAG, f'{signature} raised {type(e)} exception, {result.code.value}')
+            finally:
+                done_event.set()
         with self.condition:
+            if self.turn_off:
+                return result
             self.tasks.append(task)
             self.condition.notify()
-        while not done:
+        while not done_event.is_set():
             try:
                 done_event.wait(0.01)
             except KeyboardInterrupt:
@@ -511,16 +511,17 @@ class Connection(Interface):
 
     def run_async(self, action: Callable, signature: str, call_param: tuple[Any, ...], callback: Callable[[Any], None]) -> None:
         def task() -> None:
-            result: Any = None
-            while not self.turn_off:
+            result: Any = Error(ErrorCode.RPC_NOT_STARTED, call_param)
+            if not self.turn_off:
                 try:
                     result = action()
                 except Exception as e:
                     result = _provider_error(e, call_param)
-                    lines: list[str] = [f'{signature} raised {type(e)} exception, {result.code.value}']
-                    log.debug(self.TAG, lines)
-                break
+                    log.debug(self.TAG, f'{signature} raised {type(e)} exception, {result.code.value}')
             callback(result)
         with self.condition:
-            self.tasks.append(task)
-            self.condition.notify()
+            if not self.turn_off:
+                self.tasks.append(task)
+                self.condition.notify()
+                return
+        callback(Error(ErrorCode.RPC_NOT_STARTED, call_param))
