@@ -95,7 +95,7 @@ It is recommended to keep the program running to stay synchronized with the bloc
 
 ### RPC Service (Optional)
 
-Configure RPC endpoints in `RPC_URLS` in `config.py`.
+Configure `RPC_URLS_DATA` for blockchain synchronization and `RPC_URLS_WALLET` for contract calls and wallet transactions in `config.py`.
 
 ![](/assets/readme_rpc.png)
 

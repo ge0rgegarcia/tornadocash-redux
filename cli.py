@@ -378,7 +378,7 @@ def sync_all_events(keep: bool) -> None:
     instances : list[Tornado]                = []
     try:
         for chain, metadata in helper_func.load_metadata().items():
-            data_conn: rpc.Interface = rpc.Connection(chain, config.RPC_URLS[chain])
+            data_conn: rpc.Interface = rpc.Connection(chain, config.RPC_URLS_DATA[chain])
             data_conns[chain] = data_conn
             if not data_conn.start():
                 log.error(tag, f'Failed to connect to RPC for {chain_to_string(chain)}')
@@ -545,10 +545,10 @@ def deposit_batch(key: Key, batch: str) -> None:
     # Create and start RPC connections
     wallet_conns: dict[ChainID, rpc.Interface] = {}
     for chain in parsed.keys():
-        if chain not in config.RPC_URLS:
+        if chain not in config.RPC_URLS_WALLET:
             log.error(tag, f'No RPC URL configured for chain: {chain_to_string(chain)}')
             return None
-        wallet_conns[chain] = rpc.Connection(chain, config.RPC_URLS[chain])
+        wallet_conns[chain] = rpc.Connection(chain, config.RPC_URLS_WALLET[chain])
         if not wallet_conns[chain].start():
             log.error(tag, f'Failed to connect to RPC for {chain_to_string(chain)}')
             return None
@@ -653,16 +653,16 @@ def withdraw_batch(notes_text: str, recipient: ChecksumAddress, key_or_relayer: 
     data_conns  : dict[ChainID, rpc.Interface] = {}
     try:
         for chain in parsed:
-            if chain not in config.RPC_URLS:
+            if chain not in config.RPC_URLS_WALLET or chain not in config.RPC_URLS_DATA:
                 log.error(tag, f'No RPC URL configured for chain: {chain_to_string(chain)}')
                 return
-            wallet_conn: rpc.Interface = rpc.Connection(chain, config.RPC_URLS[chain])
+            wallet_conn: rpc.Interface = rpc.Connection(chain, config.RPC_URLS_WALLET[chain])
             wallet_conns[chain] = wallet_conn
             if not wallet_conn.start():
                 log.error(tag, f'Failed to connect to RPC for {chain_to_string(chain)}')
                 return
 
-            data_conn: rpc.Interface = rpc.Connection(chain, config.RPC_URLS[chain])
+            data_conn: rpc.Interface = rpc.Connection(chain, config.RPC_URLS_DATA[chain])
             data_conns[chain] = data_conn
             if not data_conn.start():
                 log.error(tag, f'Failed to connect to data RPC for {chain_to_string(chain)}')

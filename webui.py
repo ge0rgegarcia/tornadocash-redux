@@ -131,13 +131,13 @@ class Backend:
                     return
                 for item in items:
                     item.phase = 'connecting'
-                data_conn: rpc.Connection = rpc.Connection(chain, config.RPC_URLS[chain])
+                data_conn: rpc.Connection = rpc.Connection(chain, config.RPC_URLS_DATA[chain])
                 self.data_conns[chain] = data_conn
                 if not await asyncio.to_thread(data_conn.start):
                     raise RuntimeError('RPC connection failed to start')
                 if self.stopping:
                     return
-                wallet_conn: rpc.Connection = rpc.Connection(chain, config.RPC_URLS[chain])
+                wallet_conn: rpc.Connection = rpc.Connection(chain, config.RPC_URLS_WALLET[chain])
                 self.wallet_conns[chain] = wallet_conn
                 if not await asyncio.to_thread(wallet_conn.start):
                     raise RuntimeError('Wallet RPC connection failed to start')

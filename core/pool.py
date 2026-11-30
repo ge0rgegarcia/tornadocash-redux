@@ -74,9 +74,9 @@ class Tornado(PoolPoller.Handler):
             erc20_abi: str = f.read()
         try:
             if self.data_conn is None:
-                self.data_conn = rpc.Connection(self.chain, config.RPC_URLS[self.chain])
+                self.data_conn = rpc.Connection(self.chain, config.RPC_URLS_DATA[self.chain])
             if self.wallet_conn is None:
-                self.wallet_conn = rpc.Connection(self.chain, config.RPC_URLS[self.chain])
+                self.wallet_conn = rpc.Connection(self.chain, config.RPC_URLS_WALLET[self.chain])
             for rpc_conn, rpc_external in ((self.data_conn, self.data_external), (self.wallet_conn, self.wallet_external)):
                 if not rpc_external and not rpc_conn.start():
                     raise RuntimeError(f'Failed to start RPC connection for {self.chain}')

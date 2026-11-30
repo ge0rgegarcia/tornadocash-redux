@@ -385,7 +385,7 @@ class PoolPoller(object):
         self.deposits      : int                      = 0
         self.withdrawals   : int                      = 0
         if self.data_conn is None:
-            self.data_conn = rpc.Connection(self.chain, config.RPC_URLS[self.chain])
+            self.data_conn = rpc.Connection(self.chain, config.RPC_URLS_DATA[self.chain])
 
     '''
     Start polling

@@ -5,14 +5,25 @@ from util.mytype import ChainID, chain_to_string, Second, Symbol, TornadoUnit
 
 # ============================================== User Configurations ===================================================
 
-# RPC URLs for different chains, modify as needed
-RPC_URLS: dict[ChainID, str] = {
+# RPC URLs for blockchain data and event synchronization, modify as needed
+RPC_URLS_DATA: dict[ChainID, str] = {
     ChainID.ETHEREUM : 'https://1rpc.io/eth',
     ChainID.OPTIMISM : 'https://optimism-rpc.publicnode.com',
     ChainID.BSC      : 'https://public-bsc-mainnet.fastnode.io',
     ChainID.POLYGON  : 'https://polygon.drpc.org',
     ChainID.ARBITRUM : 'https://arbitrum-one-rpc.publicnode.com',
     ChainID.AVALANCHE: 'https://avalanche-c-chain-rpc.publicnode.com',
+    ChainID.SEPOLIA  : 'https://ethereum-sepolia-rpc.publicnode.com',
+}
+
+# RPC URLs for contract calls and wallet transactions, from OneKey's network directory.
+RPC_URLS_WALLET: dict[ChainID, str] = {
+    ChainID.ETHEREUM : 'https://ethereum-rpc.publicnode.com',
+    ChainID.OPTIMISM : 'https://mainnet.optimism.io',
+    ChainID.BSC      : 'https://bsc-dataseed1.bnbchain.org',
+    ChainID.POLYGON  : 'https://polygon.drpc.org',
+    ChainID.ARBITRUM : 'https://arb1.arbitrum.io/rpc',
+    ChainID.AVALANCHE: 'https://api.avax.network/ext/bc/C/rpc',
     ChainID.SEPOLIA  : 'https://ethereum-sepolia-rpc.publicnode.com',
 }
 
