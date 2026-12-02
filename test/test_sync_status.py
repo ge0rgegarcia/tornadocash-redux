@@ -16,12 +16,12 @@ from util.mytype import ChainID
 
 @pytest.fixture
 def poller(monkeypatch: pytest.MonkeyPatch) -> sync.PoolPoller:
-    connection: SimpleNamespace = SimpleNamespace(
+    data_conn: SimpleNamespace = SimpleNamespace(
         started=lambda: True,
         latest_block_number=lambda: 5,
         log_receipt=lambda *args: [],
     )
-    value     : sync.PoolPoller = sync.PoolPoller(ChainID.ETHEREUM, connection, poll_interval=15)
+    value     : sync.PoolPoller = sync.PoolPoller(ChainID.ETHEREUM, data_conn, poll_interval=15)
     value.off = False
     value.contract = '0x0000000000000000000000000000000000000001'
     monkeypatch.setitem(sync.config.BLOCKCHAIN_LOG_EVENT_POLL_BLOCKS_PER_REQUEST, value.chain, 2)
@@ -86,7 +86,7 @@ def test_wait_sync_refreshes_long_idle_only_when_needed(poller: sync.PoolPoller,
                                                       waiter: tuple[ThreadPoolExecutor, threading.Event],
                                                       age: int, refresh: bool, calls: int) -> None:
     head: Mock = Mock(side_effect=[5, 7])
-    poller.connection.latest_block_number = head
+    poller.data_conn.latest_block_number = head
     poller.off = True
     assert poller.start(poller.contract, 4)
     assert idle_poll.wait(1)
@@ -102,7 +102,7 @@ def test_wait_sync_refreshes_long_idle_only_when_needed(poller: sync.PoolPoller,
 def test_refresh_before_idle_predicate_is_not_lost(poller: sync.PoolPoller, monkeypatch: pytest.MonkeyPatch,
                                                  idle_poll: threading.Event, waiter: tuple[ThreadPoolExecutor, threading.Event]) -> None:
     head: Mock = Mock(side_effect=[5, 7])
-    poller.connection.latest_block_number = head
+    poller.data_conn.latest_block_number = head
     worker, entered = waiter
     original_wait = poller.cond.wait_for
 
@@ -137,7 +137,7 @@ def test_concurrent_refreshes_share_one_pending_head(poller: sync.PoolPoller, id
             assert release.wait(2)
         return 5
 
-    poller.connection.latest_block_number = head
+    poller.data_conn.latest_block_number = head
     poller.off = True
     assert poller.start(poller.contract, 4)
     assert idle_poll.wait(1)
@@ -175,7 +175,7 @@ def test_refresh_during_inflight_head_requires_a_new_request(poller: sync.PoolPo
             return 5
         return 7
 
-    poller.connection.latest_block_number = head
+    poller.data_conn.latest_block_number = head
     poller.off = True
     assert poller.start(poller.contract, 4)
     try:
@@ -215,7 +215,7 @@ def test_stale_waiter_reuses_a_slow_refresh_instead_of_requeuing(poller: sync.Po
         return original_wait(timeout)
 
     monkeypatch.setattr(poller.cond, 'wait', wait)
-    poller.connection.latest_block_number = head
+    poller.data_conn.latest_block_number = head
     poller.off = True
     assert poller.start(poller.contract, 4)
     try:
@@ -239,7 +239,7 @@ def test_refresh_during_persistence_survives_the_old_round(poller: sync.PoolPoll
     writing: threading.Event = threading.Event()
     release: threading.Event = threading.Event()
     head: Mock = Mock(side_effect=[5, 7])
-    poller.connection.latest_block_number = head
+    poller.data_conn.latest_block_number = head
 
     class Storage(sync.PoolPoller.Handler):
 
@@ -272,7 +272,7 @@ def test_refresh_does_not_interrupt_rpc_retry_delay(poller: sync.PoolPoller, mon
     retrying: threading.Event = threading.Event()
     notified: list[bool] = []
     head: Mock = Mock(side_effect=[rpc.Error(rpc.ErrorCode.GATEWAY_TIMEOUT, ()), 5])
-    poller.connection.latest_block_number = head
+    poller.data_conn.latest_block_number = head
 
     def wait(interval: float, condition: threading.Condition) -> None:
         if poller.error:
@@ -380,7 +380,7 @@ def test_wait_sync_survives_rpc_retry_until_recovery(poller: sync.PoolPoller, mo
     retrying: threading.Event = threading.Event()
     release : threading.Event = threading.Event()
     latest = iter([rpc.Error(rpc.ErrorCode.GATEWAY_TIMEOUT, ()), 5])
-    poller.connection.latest_block_number = lambda: next(latest)
+    poller.data_conn.latest_block_number = lambda: next(latest)
 
     def wait(interval: float, condition: threading.Condition) -> None:
         if poller.error:
@@ -466,7 +466,7 @@ def test_initial_head_retry_has_no_progress_until_recovery(poller: sync.PoolPoll
     assert initial['progress'] is initial['latest_block'] is initial['synced_block'] is None
     assert initial['remaining_blocks'] is None
     latest = iter([rpc.Error(rpc.ErrorCode.UNKNOWN, ('private request argument',), 'upstream unavailable ' + 'x' * 400), 5])
-    poller.connection.latest_block_number = lambda: next(latest)
+    poller.data_conn.latest_block_number = lambda: next(latest)
     retrying: list[dict[str, Any]] = []
     recovered: list[dict[str, Any]] = []
 
@@ -501,7 +501,7 @@ def test_initial_head_retry_has_no_progress_until_recovery(poller: sync.PoolPoll
 
 def test_log_retry_pauses_progress_and_recovers_after_success(poller: sync.PoolPoller, monkeypatch: pytest.MonkeyPatch) -> None:
     logs = iter([rpc.Error(rpc.ErrorCode.GATEWAY_TIMEOUT, (), 'log request timed out')])
-    poller.connection.log_receipt = lambda *args: next(logs, [])
+    poller.data_conn.log_receipt = lambda *args: next(logs, [])
     retrying: list[dict[str, Any]] = []
     recovered: list[dict[str, Any]] = []
 
@@ -544,7 +544,7 @@ def test_failed_write_keeps_last_committed_block(poller: sync.PoolPoller) -> Non
             'transactionHash': HexBytes(bytes(32)),
         }]
 
-    poller.connection.log_receipt = logs
+    poller.data_conn.log_receipt = logs
 
     class Storage(sync.PoolPoller.Handler):
 
@@ -568,7 +568,7 @@ def test_failed_write_keeps_last_committed_block(poller: sync.PoolPoller) -> Non
 
 def test_rpc_failure_revokes_synchronized_status(poller: sync.PoolPoller, monkeypatch: pytest.MonkeyPatch) -> None:
     latest = iter([5, rpc.Error(rpc.ErrorCode.GATEWAY_TIMEOUT, ())])
-    poller.connection.latest_block_number = lambda: next(latest)
+    poller.data_conn.latest_block_number = lambda: next(latest)
     statuses: list[dict[str, Any]] = []
 
     def wait(interval: float, *args: Any) -> None:

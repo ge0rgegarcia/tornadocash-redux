@@ -66,8 +66,8 @@ def compiled_contracts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 @pytest.fixture
 def instances(monkeypatch: pytest.MonkeyPatch, compiled_contracts):
-    connection = SimpleNamespace(nonce=Mock(return_value=7), sign_transaction=Mock(), send_transaction=Mock())
-    connection.get_contract = Mock(side_effect=lambda address, abi, **kwargs: Web3().eth.contract(address=address, abi=abi, **kwargs))
+    wallet_conn = SimpleNamespace(nonce=Mock(return_value=7), sign_transaction=Mock(), send_transaction=Mock())
+    wallet_conn.get_contract = Mock(side_effect=lambda address, abi, **kwargs: Web3().eth.contract(address=address, abi=abi, **kwargs))
     proxy_abi = json.loads(Path(config.TORNADO_PROXY_ABI_PATH).read_text())
     token_abi = json.loads(Path(config.ERC20_ABI_PATH).read_text())
     count = 0
@@ -76,7 +76,7 @@ def instances(monkeypatch: pytest.MonkeyPatch, compiled_contracts):
         nonlocal count
         count += 1
         tornado = object.__new__(Tornado)
-        tornado.external, tornado.connection = True, connection
+        tornado.wallet_external, tornado.wallet_conn = True, wallet_conn
         tornado.chain, tornado.symbol, tornado.unit = ChainID.ETHEREUM, symbol, unit
         tornado.proxy_address = PROXY
         tornado.deployment_address = Web3.to_checksum_address('0x' + f'{count:040x}')
@@ -115,10 +115,10 @@ def test_native_batch_encodes_values_and_only_builds_the_outer_transaction(insta
     for call, tornado, commitment in zip(calls, (first, second), (COMMITMENT, ROOT)):
         args = tornado.proxy_contract.decode_function_input(call['callData'])[1]
         assert args == {'_tornado':tornado.deployment_address, '_commitment':bytes(commitment), '_encryptedNote':b''}
-    first.connection.nonce.assert_called_once_with(ACCOUNT, block='pending')
+    first.wallet_conn.nonce.assert_called_once_with(ACCOUNT, block='pending')
     batch_tx.rpc.contract_build_tx.assert_called_once()
-    first.connection.sign_transaction.assert_not_called()
-    first.connection.send_transaction.assert_not_called()
+    first.wallet_conn.sign_transaction.assert_not_called()
+    first.wallet_conn.send_transaction.assert_not_called()
     compiled_contracts[0].assert_not_called()
 
 
@@ -161,7 +161,7 @@ def test_approval_sums_each_token_and_uses_the_deployed_address(instances) -> No
     args = decode(transaction, config.ERC20_ABI_PATH)
     assert list(args.values()) == [RECIPIENT, 1100 * 10**18]
     assert transaction['to'] == TOKEN and transaction['value'] == 0 and transaction['nonce'] == 7
-    dai.connection.nonce.assert_called_once_with(ACCOUNT, block='pending')
+    dai.wallet_conn.nonce.assert_called_once_with(ACCOUNT, block='pending')
 
 
 def test_missing_batch_contract_does_not_affect_native_batches(instances) -> None:
@@ -176,7 +176,7 @@ def test_deployed_batch_uses_the_next_pending_nonce_for_each_step(instances) -> 
     tornado = instances(Symbol.DAI)
     deposits = [(tornado, COMMITMENT)]
     pending = 8
-    tornado.connection.nonce.side_effect = lambda _, *, block='latest': pending if block == 'pending' else 7
+    tornado.wallet_conn.nonce.side_effect = lambda _, *, block='latest': pending if block == 'pending' else 7
     assert batch_tx.deploy_tx(deposits, ACCOUNT)['nonce'] == 8
     pending = 11
     approval = batch_tx.approve_tx(deposits, ACCOUNT, Symbol.DAI, depositor=RECIPIENT)
@@ -211,7 +211,7 @@ def test_withdrawals_have_separate_proofs_and_one_outer_nonce(instances, compile
         tornado.prepare_withdraw.assert_called_once_with(note, RECIPIENT)
         tornado._progress.assert_any_call(f'Preparing withdrawal {index}/2')
     assert transaction['value'] == 0
-    first.connection.nonce.assert_called_once_with(ACCOUNT, block='pending')
+    first.wallet_conn.nonce.assert_called_once_with(ACCOUNT, block='pending')
     batch_tx.rpc.contract_build_tx.assert_called_once()
     compiled_contracts[0].assert_not_called()
 
@@ -222,7 +222,7 @@ def test_duplicate_withdrawal_is_rejected_before_proving(instances) -> None:
     with pytest.raises(ValueError, match='same withdrawal'):
         batch_tx.withdraw_tx([(tornado, note), (tornado, note)], ACCOUNT, RECIPIENT)
     tornado.prepare_withdraw.assert_not_called()
-    tornado.connection.nonce.assert_not_called()
+    tornado.wallet_conn.nonce.assert_not_called()
 
 
 def test_failed_proof_does_not_build_or_send_a_transaction(instances) -> None:
@@ -231,9 +231,9 @@ def test_failed_proof_does_not_build_or_send_a_transaction(instances) -> None:
     note = Note(bytearray([1] * 31), bytearray([2] * 31))
     assert batch_tx.withdraw_tx([(tornado, note)], ACCOUNT, RECIPIENT) is None
     batch_tx.rpc.contract_build_tx.assert_not_called()
-    tornado.connection.nonce.assert_not_called()
-    tornado.connection.sign_transaction.assert_not_called()
-    tornado.connection.send_transaction.assert_not_called()
+    tornado.wallet_conn.nonce.assert_not_called()
+    tornado.wallet_conn.sign_transaction.assert_not_called()
+    tornado.wallet_conn.send_transaction.assert_not_called()
 
 
 @pytest.mark.parametrize('withdraw', [False, True])
@@ -246,7 +246,7 @@ def test_batches_cannot_cross_chains(instances, withdraw) -> None:
             batch_tx.withdraw_tx([(first, note), (second, note)], ACCOUNT, RECIPIENT)
         else:
             batch_tx.deposit_tx([(first, COMMITMENT), (second, ROOT)], ACCOUNT)
-    first.connection.nonce.assert_not_called()
+    first.wallet_conn.nonce.assert_not_called()
     batch_tx.rpc.contract_build_tx.assert_not_called()
 
 
@@ -255,31 +255,31 @@ def test_rpc_failures_do_not_continue_to_later_stages(instances, stage) -> None:
     tornado = instances()
     error = rpc.Error(rpc.ErrorCode.UNKNOWN, ())
     if stage == 'nonce':
-        tornado.connection.nonce.return_value = error
+        tornado.wallet_conn.nonce.return_value = error
     elif stage == 'build':
         batch_tx.rpc.contract_build_tx.return_value = error
         batch_tx.rpc.contract_build_tx.side_effect = None
     else:
-        tornado.connection.sign_transaction.return_value = error if stage == 'sign' else SimpleNamespace(hash=ROOT)
-        tornado.connection.send_transaction.return_value = error
+        tornado.wallet_conn.sign_transaction.return_value = error if stage == 'sign' else SimpleNamespace(hash=ROOT)
+        tornado.wallet_conn.send_transaction.return_value = error
     transaction = batch_tx.deposit_tx([(tornado, COMMITMENT)], ACCOUNT)
     assert batch_tx.send(tornado, transaction, object()) is None
     if stage in ('nonce', 'build'):
-        tornado.connection.sign_transaction.assert_not_called()
+        tornado.wallet_conn.sign_transaction.assert_not_called()
     if stage != 'send':
-        tornado.connection.send_transaction.assert_not_called()
+        tornado.wallet_conn.send_transaction.assert_not_called()
 
 
 def test_signed_batch_is_sent_once(instances) -> None:
     tornado = instances()
     signed, key = object(), object()
     tx_hash = HexBytes('0x' + '99' * 32)
-    tornado.connection.sign_transaction.return_value = signed
-    tornado.connection.send_transaction.return_value = tx_hash
+    tornado.wallet_conn.sign_transaction.return_value = signed
+    tornado.wallet_conn.send_transaction.return_value = tx_hash
     transaction = batch_tx.deposit_tx([(tornado, COMMITMENT)], ACCOUNT)
     assert batch_tx.send(tornado, transaction, key) == tx_hash
-    tornado.connection.sign_transaction.assert_called_once_with(transaction, key)
-    tornado.connection.send_transaction.assert_called_once_with(signed)
+    tornado.wallet_conn.sign_transaction.assert_called_once_with(transaction, key)
+    tornado.wallet_conn.send_transaction.assert_called_once_with(signed)
 
 
 def test_contracts_compile_on_first_use_and_share_the_disk_cache(compiled_contracts) -> None:
@@ -373,8 +373,8 @@ def test_batch_build_hides_revert_details_without_signing(instances, monkeypatch
     transaction = batch_tx.deposit_tx([(tornado, COMMITMENT)], ACCOUNT)
     assert transaction is error
     assert batch_tx.send(tornado, transaction, object()) is None
-    tornado.connection.sign_transaction.assert_not_called()
-    tornado.connection.send_transaction.assert_not_called()
+    tornado.wallet_conn.sign_transaction.assert_not_called()
+    tornado.wallet_conn.send_transaction.assert_not_called()
     message = logged.call_args.args[1]
     assert 'EXECUTION_REVERTED' in message
     assert 'Duplicate commitment' not in message
@@ -399,8 +399,8 @@ def test_batch_gas_estimate_is_checked_against_ethereum_transaction_limit(instan
     assert rpc.is_error(transaction)
     assert transaction.code == rpc.ErrorCode.GAS_LIMIT_EXCEEDED
     assert batch_tx.send(tornado, transaction, object()) is None
-    tornado.connection.sign_transaction.assert_not_called()
-    tornado.connection.send_transaction.assert_not_called()
+    tornado.wallet_conn.sign_transaction.assert_not_called()
+    tornado.wallet_conn.send_transaction.assert_not_called()
 
 
 @pytest.mark.parametrize('needs_more_gas', [False, True])

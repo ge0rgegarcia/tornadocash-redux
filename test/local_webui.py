@@ -52,7 +52,8 @@ def configure(state: Path) -> dict:
     ChainID._value2member_map_[31337] = ChainID.SEPOLIA
     config.METADATA_PATH = str(state / 'metadata.json')
     config.BATCH_CONTRACTS_PATH = str(contracts)
-    config.RPC_URLS = {ChainID.SEPOLIA: 'http://127.0.0.1:18545'}
+    config.RPC_URLS_DATA = {ChainID.SEPOLIA: 'http://127.0.0.1:18545'}
+    config.RPC_URLS_WALLET = dict(config.RPC_URLS_DATA)
     config.DATABASE_PATHS = {ChainID.SEPOLIA: {
         Symbol(symbol): {TornadoUnit(unit): str(state / 'db' / f'{symbol}-{unit}.sqlite')
                          for unit in metadata[symbol]['deployed_address']}

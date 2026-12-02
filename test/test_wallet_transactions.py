@@ -26,7 +26,8 @@ def note() -> Note:
 @pytest.fixture
 def tornado(monkeypatch: pytest.MonkeyPatch) -> pool.Tornado:
     instance: pool.Tornado = object.__new__(pool.Tornado)
-    instance.external: bool = True
+    instance.wallet_external     : bool = True
+    instance.data_external: bool = True
     instance.tag     : str  = 'test'
     instance.chain, instance.symbol, instance.unit = ChainID.ETHEREUM, Symbol.ETH, TornadoUnit.UNIT_1
     instance.note_deposited, instance.note_withdrawn = Mock(return_value=False), Mock(return_value=False)
@@ -40,8 +41,9 @@ def tornado(monkeypatch: pytest.MonkeyPatch) -> pool.Tornado:
                                     get_merkle_proof=Mock(return_value=MerkleProof(HexBytes('0x' + '33' * 32))))
     proof: dict[str, Any] = {'solidity': {'proof': '0x01', 'publicSignals': ['0x00'] * 6}}
     instance.zksnark = SimpleNamespace(prove=Mock(return_value=proof), verify=Mock(return_value=True))
-    instance.connection = SimpleNamespace(nonce=Mock(return_value=0), gas_price=Mock(return_value=1),
+    instance.wallet_conn = SimpleNamespace(nonce=Mock(return_value=0), gas_price=Mock(return_value=1),
                                           sign_transaction=Mock(), send_transaction=Mock())
+    instance.data_conn = SimpleNamespace(started=Mock(return_value=True))
     monkeypatch.setattr(pool.rpc, 'contract_build_tx', Mock(side_effect=lambda contract, method, tx, *args:
                         {**tx, 'to': RECIPIENT, 'data': b'\x01'}))
     monkeypatch.setattr(pool.rpc, 'contract_call', Mock(return_value=True))
@@ -53,8 +55,8 @@ def test_deposit_builds_an_unsigned_native_transaction(tornado: pool.Tornado, no
     assert tx == {'from': ACCOUNT, 'to': RECIPIENT, 'chainId': 1, 'nonce': 0, 'value': 10 ** 18, 'data': b'\x01'}
     tornado.note_deposited.assert_not_called()
     pool.rpc.contract_call.assert_not_called()
-    tornado.connection.sign_transaction.assert_not_called()
-    tornado.connection.send_transaction.assert_not_called()
+    tornado.wallet_conn.sign_transaction.assert_not_called()
+    tornado.wallet_conn.send_transaction.assert_not_called()
 
 
 def test_deposit_reports_only_the_steps_it_runs(tornado: pool.Tornado, note: Note) -> None:
@@ -66,7 +68,7 @@ def test_deposit_reports_only_the_steps_it_runs(tornado: pool.Tornado, note: Not
     messages.clear()
     assert tornado.deposit_tx(note.commitment, ACCOUNT, nonce=7) is not None
     assert messages == ['Building deposit transaction']
-    tornado.connection.nonce.assert_called_once_with(ACCOUNT)
+    tornado.wallet_conn.nonce.assert_called_once_with(ACCOUNT)
 
 
 def test_progress_uses_a_handler_snapshot(tornado: pool.Tornado) -> None:
@@ -85,8 +87,8 @@ def test_erc20_builds_without_preflight_queries_or_automatic_approval(tornado: p
     pool.rpc.contract_build_tx.assert_called_once()
     pool.rpc.contract_call.assert_not_called()
     tornado.note_deposited.assert_not_called()
-    tornado.connection.sign_transaction.assert_not_called()
-    tornado.connection.send_transaction.assert_not_called()
+    tornado.wallet_conn.sign_transaction.assert_not_called()
+    tornado.wallet_conn.send_transaction.assert_not_called()
     assert tornado.approve_tx(ACCOUNT)['chainId'] == 1
     assert pool.rpc.contract_build_tx.call_args.args[1] == 'approve'
 
@@ -105,8 +107,8 @@ def test_build_failure_preserves_rpc_error_and_never_signs(tornado: pool.Tornado
     key = Key('11' * 32)
     signed = {'approve': (key,), 'deposit': (note.commitment, key), 'withdraw': (note, RECIPIENT, key)}
     assert getattr(tornado, method)(*signed[method]) is None
-    tornado.connection.sign_transaction.assert_not_called()
-    tornado.connection.send_transaction.assert_not_called()
+    tornado.wallet_conn.sign_transaction.assert_not_called()
+    tornado.wallet_conn.send_transaction.assert_not_called()
     assert all(call.args[1].endswith('failed to build transaction, RPC error: EXECUTION_REVERTED')
                for call in logged.call_args_list)
     assert logged.call_count == 2 and error.msg == 'Raw RPC details'
@@ -119,8 +121,8 @@ def test_missing_unsigned_transaction_never_signs(tornado: pool.Tornado, note: N
     key = Key('11' * 32)
     args = {'approve': (key,), 'deposit': (note.commitment, key), 'withdraw': (note, RECIPIENT, key)}
     assert getattr(tornado, method)(*args[method]) is None
-    tornado.connection.sign_transaction.assert_not_called()
-    tornado.connection.send_transaction.assert_not_called()
+    tornado.wallet_conn.sign_transaction.assert_not_called()
+    tornado.wallet_conn.send_transaction.assert_not_called()
 
 
 @pytest.mark.parametrize('method', ['approve', 'deposit', 'withdraw'])
@@ -128,14 +130,14 @@ def test_missing_unsigned_transaction_never_signs(tornado: pool.Tornado, note: N
 def test_send_failure_hides_revert_reason_in_cli_logs(tornado: pool.Tornado, note: Note,
         monkeypatch: pytest.MonkeyPatch, method: str, reason: str | None) -> None:
     error = pool.rpc.Error(pool.rpc.ErrorCode.EXECUTION_REVERTED, (), 'Raw RPC details', reason)
-    tornado.connection.send_transaction.return_value = error
+    tornado.wallet_conn.send_transaction.return_value = error
     logged = Mock()
     monkeypatch.setattr(pool.log, 'error', logged)
     key = Key('11' * 32)
     args = {'approve': (key,), 'deposit': (note.commitment, key), 'withdraw': (note, RECIPIENT, key)}
     assert getattr(tornado, method)(*args[method]) is None
-    tornado.connection.sign_transaction.assert_called_once()
-    tornado.connection.send_transaction.assert_called_once()
+    tornado.wallet_conn.sign_transaction.assert_called_once()
+    tornado.wallet_conn.send_transaction.assert_called_once()
     message = logged.call_args.args[1]
     assert message.endswith('failed to send transaction, RPC error: EXECUTION_REVERTED')
     assert 'Raw RPC details' not in message
@@ -181,7 +183,7 @@ def test_explicit_full_init_builds_tree_atomically_and_future_sync_appends(torna
     tree.add.assert_called_once_with(commitment)
     tx = tornado.withdraw_tx(note, ACCOUNT, RECIPIENT, merkle_proof, proof)
     assert tx['from'] == ACCOUNT
-    tornado.connection.sign_transaction.assert_not_called()
+    tornado.wallet_conn.sign_transaction.assert_not_called()
 
 
 def test_tree_initialization_forwards_real_layer_progress(tornado: pool.Tornado, note: Note, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -262,7 +264,7 @@ def test_concurrent_full_init_builds_only_one_tree(tornado: pool.Tornado, monkey
 def test_initialization_builds_tree_only_when_explicitly_requested(tornado: pool.Tornado, monkeypatch: pytest.MonkeyPatch, sync_only: bool) -> None:
     tree, tornado.tree = tornado.tree, None
     tornado.initialized = False
-    tornado.connection.started = Mock(return_value=True)
+    tornado.wallet_conn.started = Mock(return_value=True)
     tornado.db.open, tornado.db.check_integrity = Mock(return_value=True), Mock(return_value=True)
     tornado.poller = SimpleNamespace(add_handler=Mock())
     create = Mock(return_value=tree)
@@ -407,7 +409,7 @@ def test_relayer_reuses_preparation_after_explicit_full_init(tornado: pool.Torna
     assert tornado.sync_only is False
     tornado.zksnark.prove.assert_called_once()
     assert all('timeout' not in call.kwargs for call in get.call_args_list + post.call_args_list)
-    tornado.connection.send_transaction.assert_not_called()
+    tornado.wallet_conn.send_transaction.assert_not_called()
 
 
 @pytest.mark.parametrize('url', ['http://user:password@relayer.example', 'httpx://relayer.example'])
@@ -454,11 +456,11 @@ def test_relayer_errors_show_only_relevant_diagnostics(tornado: pool.Tornado, no
 
 def test_direct_withdraw_still_signs_and_sends(tornado: pool.Tornado, note: Note) -> None:
     key: Key = Key('11' * 32)
-    tornado.connection.send_transaction.return_value = HASH
+    tornado.wallet_conn.send_transaction.return_value = HASH
     assert tornado.withdraw(note, RECIPIENT, key) == HASH
-    tornado.connection.nonce.assert_called_once_with(key.eth_address())
-    tornado.connection.sign_transaction.assert_called_once()
-    tornado.connection.send_transaction.assert_called_once_with(tornado.connection.sign_transaction.return_value)
+    tornado.wallet_conn.nonce.assert_called_once_with(key.eth_address())
+    tornado.wallet_conn.sign_transaction.assert_called_once()
+    tornado.wallet_conn.send_transaction.assert_called_once_with(tornado.wallet_conn.sign_transaction.return_value)
     tornado.zksnark.prove.assert_called_once()
     tornado.zksnark.verify.assert_called_once()
     tornado.note_deposited.assert_not_called()

@@ -43,8 +43,8 @@ def environment(anvil, compiled):
     key = Key(Account.create().key.to_0x_hex())
     owner = key.eth_address()
     assert 'error' not in anvil.provider.make_request('anvil_setBalance', [owner, hex(100 * 10**18)])
-    connection = rpc.Connection(ChainID.SEPOLIA, anvil.provider.endpoint_uri)
-    assert connection.start()
+    wallet_conn = rpc.Connection(ChainID.SEPOLIA, anvil.provider.endpoint_uri)
+    assert wallet_conn.start()
     tokens, pools, stages = {}, {}, []
     metadata = SimpleNamespace(multicall_address=multicall.address, token_address={}, decimals={Symbol.ETH: 18})
 
@@ -60,9 +60,9 @@ def environment(anvil, compiled):
         proxy.functions.addPool(pool.address).transact({'from': account})
         pools[pool.address] = pool
         result = object.__new__(Tornado)
-        result.external = True
+        result.wallet_external = True
         result.chain, result.symbol, result.unit = ChainID.SEPOLIA, symbol, unit
-        result.connection, result.meta = connection, metadata
+        result.wallet_conn, result.meta = wallet_conn, metadata
         result.proxy_address, result.deployment_address = proxy.address, pool.address
         result.proxy_contract, result.token_contract = proxy, token
         result._progress = stages.append
@@ -73,8 +73,8 @@ def environment(anvil, compiled):
         tx_hash = batch_tx.send(tornado, transaction, key)
         assert isinstance(tx_hash, HexBytes)
         receipt = anvil.eth.wait_for_transaction_receipt(tx_hash)
-        assert connection.transaction_receipt(tx_hash) == receipt
-        submitted = connection.transaction(tx_hash)
+        assert wallet_conn.transaction_receipt(tx_hash) == receipt
+        submitted = wallet_conn.transaction(tx_hash)
         assert not rpc.is_error(submitted)
         assert submitted['from'] == owner and submitted['input'] == HexBytes(transaction['data'])
         assert submitted['nonce'] == transaction['nonce'] and submitted['value'] == transaction.get('value', 0)
@@ -82,7 +82,7 @@ def environment(anvil, compiled):
         expected = webui.encode_wallet_format_tx(transaction)
         item = SimpleNamespace(tornado=tornado)
         backend = object.__new__(webui.Backend)
-        with patch.object(connection, 'transaction_revert_reason', wraps=connection.transaction_revert_reason) as trace:
+        with patch.object(wallet_conn, 'transaction_revert_reason', wraps=wallet_conn.transaction_revert_reason) as trace:
             verified = backend._receipt(item, tx_hash.to_0x_hex(), lambda: None, stages.append, expected)
             assert verified['status'] == ('confirmed' if receipt['status'] else 'failed')
             trace.assert_not_called()
@@ -94,12 +94,12 @@ def environment(anvil, compiled):
         return receipt
 
     try:
-        yield SimpleNamespace(web3=anvil, connection=connection, owner=owner, key=key, account=account,
+        yield SimpleNamespace(web3=anvil, wallet_conn=wallet_conn, owner=owner, key=key, account=account,
                               proxy=proxy, multicall=multicall, tokens=tokens, pools=pools,
                               tornado=tornado, send=send, deploy=deploy, stages=stages)
     finally:
         anvil.provider.make_request('evm_setAutomine', [True])
-        connection.stop()
+        wallet_conn.stop()
         anvil.provider.make_request('evm_revert', [snapshot])
 
 
@@ -171,20 +171,20 @@ def test_batch_nonce_follows_an_unmined_previous_transaction(environment):
         'from': env.owner, 'to': env.account, 'value': 1, 'nonce': 0, 'gas': 21000,
         'gasPrice': env.web3.eth.gas_price, 'chainId': ChainID.SEPOLIA.value,
     }
-    signed = env.connection.sign_transaction(transfer, env.key)
-    previous = env.connection.send_transaction(signed)
+    signed = env.wallet_conn.sign_transaction(transfer, env.key)
+    previous = env.wallet_conn.send_transaction(signed)
     assert not rpc.is_error(previous)
-    assert env.connection.nonce(env.owner) == 0 and env.connection.nonce(env.owner, block='pending') == 1
-    missing = env.connection.transaction_receipt(previous)
+    assert env.wallet_conn.nonce(env.owner) == 0 and env.wallet_conn.nonce(env.owner, block='pending') == 1
+    missing = env.wallet_conn.transaction_receipt(previous)
     assert rpc.is_error(missing) and missing.code == rpc.ErrorCode.TX_HASH_NOT_FOUND
     transaction = batch_tx.deposit_tx([(native, commitment(1))], env.owner)
     assert transaction['nonce'] == 1
     current = batch_tx.send(native, transaction, env.key)
     assert isinstance(current, HexBytes)
     assert 'error' not in env.web3.provider.make_request('evm_mine', [])
-    assert env.connection.transaction_receipt(previous)['status'] == 1
-    assert env.connection.transaction_receipt(current)['status'] == 1
-    assert env.connection.nonce(env.owner) == 2
+    assert env.wallet_conn.transaction_receipt(previous)['status'] == 1
+    assert env.wallet_conn.transaction_receipt(current)['status'] == 1
+    assert env.wallet_conn.nonce(env.owner) == 2
 
 
 def test_native_batch_rolls_back_when_a_commitment_was_used_after_building(environment):
@@ -198,7 +198,7 @@ def test_native_batch_rolls_back_when_a_commitment_was_used_after_building(envir
     receipt = env.send(native, transaction)
     pool = env.pools[native.deployment_address]
     assert receipt['status'] == 0
-    assert env.connection.transaction_revert_reason(receipt['transactionHash']) == 'Call failed'
+    assert env.wallet_conn.transaction_revert_reason(receipt['transactionHash']) == 'Call failed'
     assert pool.functions.count().call() == 1
     assert not pool.functions.commitments(commitment(1)).call()
     assert env.web3.eth.get_balance(pool.address) == 10**17
@@ -214,12 +214,12 @@ def test_reverted_anvil_transactions_hide_reasons_from_webui_and_cli(environment
     contract = env.deploy('TestReverter')
     tornado = env.tornado()
     transaction = getattr(contract.functions, method)(*args).build_transaction({
-        'from': env.owner, 'chainId': ChainID.SEPOLIA.value, 'nonce': env.connection.nonce(env.owner),
+        'from': env.owner, 'chainId': ChainID.SEPOLIA.value, 'nonce': env.wallet_conn.nonce(env.owner),
         'gas': 100000, 'gasPrice': env.web3.eth.gas_price,
     })
     receipt = env.send(tornado, transaction)
     assert receipt['status'] == 0
-    reason = env.connection.transaction_revert_reason(receipt['transactionHash'])
+    reason = env.wallet_conn.transaction_revert_reason(receipt['transactionHash'])
     assert expected in reason
     if method == 'failCustom':
         selector = env.web3.keccak(text='FixtureError(uint256)')[:4].to_0x_hex()
@@ -233,8 +233,8 @@ def test_reverted_anvil_transactions_hide_reasons_from_webui_and_cli(environment
     monkeypatch.setattr(cli.log, 'info', info)
     monkeypatch.setattr(cli.log, 'error', error)
     monkeypatch.setattr(cli.helper_func, 'wait', lambda _: None)
-    with patch.object(env.connection, 'transaction_revert_reason', wraps=env.connection.transaction_revert_reason) as trace:
-        assert cli._wait_batch_receipt(env.connection, receipt['transactionHash'], 'Withdrawal') is None
+    with patch.object(env.wallet_conn, 'transaction_revert_reason', wraps=env.wallet_conn.transaction_revert_reason) as trace:
+        assert cli._wait_batch_receipt(env.wallet_conn, receipt['transactionHash'], 'Withdrawal') is None
         trace.assert_not_called()
     assert receipt['transactionHash'].to_0x_hex() in error.call_args.args[1]
     assert reason not in error.call_args.args[1]

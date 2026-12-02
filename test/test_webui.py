@@ -12,7 +12,12 @@ from websockets.asyncio.client import ClientConnection, connect
 from websockets.asyncio.server import ServerConnection, serve
 import asyncio
 import json
+import os
 import pytest
+import select
+import signal
+import subprocess
+import sys
 import threading
 import time
 
@@ -112,8 +117,12 @@ class FakeTornado:
         self.mutex           : threading.Lock  = threading.Lock()
         self.init            : Mock            = Mock(return_value=True)
         self.un_init         : Mock            = Mock()
-        self.connection      : SimpleNamespace = SimpleNamespace(transaction_receipt=Mock(return_value={'status': 1}),
+        self.wallet_conn      : SimpleNamespace = SimpleNamespace(transaction_receipt=Mock(return_value={'status': 1}),
                                                                  transaction_revert_reason=Mock(return_value=None))
+        self.data_conn: SimpleNamespace = SimpleNamespace(
+            transaction_receipt=Mock(side_effect=AssertionError('Receipt lookup used the data RPC.')),
+            transaction=Mock(side_effect=AssertionError('Transaction lookup used the data RPC.')),
+        )
         self.note_deposited  : Mock            = Mock(return_value=True)
         self.note_withdrawn  : Mock            = Mock(return_value=False)
         self.note_age        : Mock            = Mock(return_value=(7, 3))
@@ -130,6 +139,8 @@ def backend(monkeypatch: pytest.MonkeyPatch) -> webui.Backend:
     }}, decimals={Symbol.DAI: 18})
     monkeypatch.setattr(webui.helper_func, 'load_metadata', lambda: {ChainID.ETHEREUM: meta})
     monkeypatch.setattr(webui.log, 'get_recent', lambda after_id=0: [])
+    monkeypatch.setattr(webui.config, 'RPC_URLS_DATA', {ChainID.ETHEREUM: 'mock://data/ethereum'}, raising=False)
+    monkeypatch.setattr(webui.config, 'RPC_URLS_WALLET', {ChainID.ETHEREUM: 'mock://wallet/ethereum'}, raising=False)
     backend = webui.Backend({ChainID.ETHEREUM})
     for item in backend.instances.values():
         item.totals = (100, 30)
@@ -230,8 +241,8 @@ def test_websocket_streams_batch_compiler_stages_before_the_transaction(backend:
     tornado.proxy_address = RECIPIENT
     tornado.handlers = [webui.Counters(item)]
     tornado._progress = partial(webui.Tornado._progress, tornado)
-    tornado.connection.nonce = Mock(return_value=7)
-    tornado.connection.get_contract = Mock(return_value=object())
+    tornado.wallet_conn.nonce = Mock(return_value=7)
+    tornado.wallet_conn.get_contract = Mock(return_value=object())
     monkeypatch.setattr(webui.batch_tx.config, 'BATCH_CONTRACTS_PATH', str(tmp_path))
     monkeypatch.setattr(webui.batch_tx.rpc, 'contract_build_tx', Mock(return_value={'from': ACCOUNT, 'value': 0}))
     monkeypatch.setattr(compiler.solcx, 'get_installed_solc_versions', lambda: [])
@@ -310,7 +321,7 @@ def test_batch_approval_reuses_sufficient_allowance(backend: webui.Backend, oper
 
 @pytest.mark.parametrize('changed', [None, 'nonce', 'input', 'value', 'contractAddress'])
 def test_batch_creation_receipt_returns_the_actual_deployed_address(backend: webui.Backend, changed: str | None) -> None:
-    connection = backend.instances[INSTANCE].tornado.connection
+    wallet_conn = backend.instances[INSTANCE].tornado.wallet_conn
     receipt = {'status': 1, 'contractAddress': RECIPIENT}
     actual = {'from': ACCOUNT, 'to': None, 'nonce': 8, 'input': HexBytes('0x0102'), 'value': 0}
     if changed == 'nonce':
@@ -321,8 +332,8 @@ def test_batch_creation_receipt_returns_the_actual_deployed_address(backend: web
         actual['value'] = 1
     elif changed == 'contractAddress':
         receipt['contractAddress'] = None
-    connection.transaction_receipt.return_value = receipt
-    connection.transaction = Mock(return_value=actual)
+    wallet_conn.transaction_receipt.return_value = receipt
+    wallet_conn.transaction = Mock(return_value=actual)
     params = {'instance': INSTANCE, 'hash': '0x' + '12' * 32,
               'transaction': {'from': ACCOUNT, 'nonce': '0x8', 'data': '0x0102', 'value': '0x0'}}
     if changed == 'contractAddress':
@@ -338,9 +349,9 @@ def test_batch_creation_receipt_returns_the_actual_deployed_address(backend: web
 
 @pytest.mark.parametrize('mismatch', [False, True])
 def test_failed_deployment_receipt_is_verified_before_allowing_retry(backend: webui.Backend, mismatch: bool) -> None:
-    connection = backend.instances[INSTANCE].tornado.connection
-    connection.transaction_receipt.return_value = {'status': 0, 'contractAddress': None}
-    connection.transaction = Mock(return_value={'from': ACCOUNT, 'to': None, 'nonce': 8,
+    wallet_conn = backend.instances[INSTANCE].tornado.wallet_conn
+    wallet_conn.transaction_receipt.return_value = {'status': 0, 'contractAddress': None}
+    wallet_conn.transaction = Mock(return_value={'from': ACCOUNT, 'to': None, 'nonce': 8,
                                                'input': HexBytes('0x0304' if mismatch else '0x0102'), 'value': 0})
     result = backend.dispatch('receipt', {'instance': INSTANCE, 'hash': '0x' + '12' * 32,
                                          'transaction': {'from': ACCOUNT, 'data': '0x0102', 'value': '0x0'}})
@@ -536,7 +547,7 @@ def test_create_note_matches_selected_instance_without_transactions(backend: web
         tornado = item.tornado
         for method in ('approve_tx', 'deposit_tx', 'prepare_withdraw', 'withdraw_tx', 'withdraw'):
             getattr(tornado, method).assert_not_called()
-        tornado.connection.transaction_receipt.assert_not_called()
+        tornado.wallet_conn.transaction_receipt.assert_not_called()
 
 
 def test_create_note_rejects_unavailable_instance(backend: webui.Backend, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -642,8 +653,8 @@ def test_withdrawal_wakes_idle_poller_before_proving(backend: webui.Backend, ope
     monkeypatch.setattr(webui.helper_func, 'wait', lambda *args: None)
     head, persisted = [100], []
     idle, writing, release, cancelled = (threading.Event() for _ in range(4))
-    connection: SimpleNamespace = SimpleNamespace(started=lambda: True, latest_block_number=lambda: head[0], log_receipt=lambda *args: [])
-    poller    : PoolPoller      = PoolPoller(ChainID.ETHEREUM, connection)
+    data_conn: SimpleNamespace = SimpleNamespace(started=lambda: True, latest_block_number=lambda: head[0], log_receipt=lambda *args: [])
+    poller    : PoolPoller      = PoolPoller(ChainID.ETHEREUM, data_conn)
     backend.instances[INSTANCE].tornado.poller = poller
     original_wait = poller.cond.wait
 
@@ -968,12 +979,15 @@ def test_start_runs_connection_off_event_loop_and_loads_counts_before_sync(backe
         assert all(row['state'] == 'connecting' and row['progress'] is None for row in rows)
         return True
 
-    connection: SimpleNamespace = SimpleNamespace(start=Mock(side_effect=start_connection), stop=Mock())
-    monkeypatch.setattr(webui.rpc, 'Connection', Mock(return_value=connection))
+    data_conn = SimpleNamespace(start=Mock(side_effect=start_connection), request_stop=Mock(), stop=Mock())
+    wallet_conn = SimpleNamespace(start=Mock(side_effect=start_connection), request_stop=Mock(), stop=Mock())
+    factory = Mock(side_effect=lambda chain, url: (data_conn if url == webui.config.RPC_URLS_DATA[chain]
+                                                  else wallet_conn))
+    monkeypatch.setattr(webui.rpc, 'Connection', factory)
 
     class FakeTornado:
 
-        def __init__(self, *args: Any, reader: webui.ChainReader) -> None:
+        def __init__(self, *args: Any, data_conn: SimpleNamespace, reader: webui.ChainReader) -> None:
             self.name           : str             = f'ethereum-dai-{args[2].value}'
             self.last_update_sec: Second | None   = None
             self.db             : SimpleNamespace = SimpleNamespace(get_event_counts=lambda: order.append('counts') or (50, 20))
@@ -1013,17 +1027,35 @@ def test_start_runs_connection_off_event_loop_and_loads_counts_before_sync(backe
     assert constructor.call_count == 2
     reader: webui.ChainReader = constructor.call_args_list[0].kwargs['reader']
     assert isinstance(reader, webui.ChainReader)
-    assert reader.connection is connection
+    assert reader.data_conn is data_conn
     for call in constructor.call_args_list:
-        assert call.args[0] == ChainID.ETHEREUM and call.args[3] is connection
-        assert call.kwargs == {'reader': reader}
-    connection.start.assert_called_once()
-    connection.stop.assert_called_once()
+        assert call.args[0] == ChainID.ETHEREUM and call.args[3] is wallet_conn
+        assert call.kwargs == {'data_conn': data_conn, 'reader': reader}
+    assert factory.call_count == 2
+    assert {call.args[1] for call in factory.call_args_list} == {
+        webui.config.RPC_URLS_DATA[ChainID.ETHEREUM], webui.config.RPC_URLS_WALLET[ChainID.ETHEREUM],
+    }
+    assert backend.data_conns[ChainID.ETHEREUM] is data_conn
+    assert backend.wallet_conns[ChainID.ETHEREUM] is wallet_conn
+    for current in (data_conn, wallet_conn):
+        current.start.assert_called_once()
+        current.stop.assert_called_once()
 
 
-def test_failed_connection_marks_all_instances_and_closes(backend: webui.Backend, monkeypatch: pytest.MonkeyPatch) -> None:
-    connection = SimpleNamespace(start=Mock(return_value=False), stop=Mock())
-    monkeypatch.setattr(webui.rpc, 'Connection', Mock(return_value=connection))
+@pytest.mark.parametrize('failure_role', ['data', 'wallet'])
+def test_failed_connection_marks_all_instances_and_closes(backend: webui.Backend, monkeypatch: pytest.MonkeyPatch,
+                                                         failure_role: str) -> None:
+    rpc_conns = {}
+
+    def create(chain, url):
+        role = 'data' if url == webui.config.RPC_URLS_DATA[chain] else 'wallet'
+        current = SimpleNamespace(start=Mock(return_value=role != failure_role), request_stop=Mock(), stop=Mock())
+        rpc_conns[role] = current
+        return current
+
+    monkeypatch.setattr(webui.rpc, 'Connection', create)
+    constructor = Mock()
+    monkeypatch.setattr(webui, 'Tornado', constructor)
 
     async def scenario() -> None:
         for item in backend.instances.values():
@@ -1034,7 +1066,10 @@ def test_failed_connection_marks_all_instances_and_closes(backend: webui.Backend
         await backend.close()
 
     asyncio.run(scenario())
-    connection.stop.assert_called_once()
+    constructor.assert_not_called()
+    rpc_conns[failure_role].start.assert_called_once()
+    for rpc_conn in rpc_conns.values():
+        rpc_conn.stop.assert_called_once()
 
 
 def test_close_waits_for_active_operation_and_rejects_new_work(backend: webui.Backend, operations: dict[str, Mock]) -> None:
@@ -1101,9 +1136,12 @@ def test_close_finishes_all_instances_before_stopping_rpc_after_an_error(backend
     backend.instances[INSTANCE].tornado.un_init.side_effect = RuntimeError('failed')
     backend.instances['ethereum-dai-10'].tornado.un_init.side_effect = slow_close
     stop = Mock(side_effect=lambda: slow_done.is_set() or pytest.fail('RPC stopped before every instance finished'))
-    backend.connections[ChainID.ETHEREUM] = SimpleNamespace(stop=stop)
+    backend.data_conns[ChainID.ETHEREUM] = SimpleNamespace(request_stop=Mock(), stop=stop)
+    wallet_stop = Mock(side_effect=lambda: slow_done.is_set() or pytest.fail('Wallet RPC stopped before every instance finished'))
+    backend.wallet_conns[ChainID.ETHEREUM] = SimpleNamespace(request_stop=Mock(), stop=wallet_stop)
     asyncio.run(backend.close())
     stop.assert_called_once()
+    wallet_stop.assert_called_once()
 
 
 def test_websocket_survives_invalid_json_and_routes_requests(backend: webui.Backend, operations: dict[str, Mock]) -> None:
@@ -1360,20 +1398,20 @@ def test_websocket_history_and_id_based_increments_work_while_unsynchronized(bac
 
 
 def test_failed_receipt_reports_generic_failure(backend: webui.Backend, monkeypatch: pytest.MonkeyPatch) -> None:
-    connection = backend.instances[INSTANCE].tornado.connection
-    connection.transaction_receipt.return_value = {'status': 0}
+    wallet_conn = backend.instances[INSTANCE].tornado.wallet_conn
+    wallet_conn.transaction_receipt.return_value = {'status': 0}
     error = Mock()
     monkeypatch.setattr(webui.log, 'error', error)
     result = backend.dispatch('receipt', {'instance': INSTANCE, 'hash': HASH})
     assert result == {'status': 'failed'}
-    connection.transaction_revert_reason.assert_not_called()
+    wallet_conn.transaction_revert_reason.assert_not_called()
     error.assert_called_once_with('WebUI', f'Transaction reverted: {HASH}')
 
 
 def test_confirmed_receipt_does_not_request_a_trace(backend: webui.Backend) -> None:
-    connection = backend.instances[INSTANCE].tornado.connection
+    wallet_conn = backend.instances[INSTANCE].tornado.wallet_conn
     assert backend.dispatch('receipt', {'instance': INSTANCE, 'hash': HASH}) == {'status': 'confirmed'}
-    connection.transaction_revert_reason.assert_not_called()
+    wallet_conn.transaction_revert_reason.assert_not_called()
 
 
 @pytest.mark.parametrize(('code', 'message'), [
@@ -1381,10 +1419,114 @@ def test_confirmed_receipt_does_not_request_a_trace(backend: webui.Backend) -> N
     (webui.rpc.ErrorCode.GAS_LIMIT_EXCEEDED, webui.batch_tx.GAS_LIMIT_MESSAGE),
 ])
 def test_build_error_uses_public_message(backend: webui.Backend, code: webui.rpc.ErrorCode, message: str) -> None:
-    connection = backend.instances[INSTANCE].tornado
-    connection.approve_tx.return_value = webui.rpc.Error(code, (), reason='Private contract details')
+    tornado = backend.instances[INSTANCE].tornado
+    tornado.approve_tx.return_value = webui.rpc.Error(code, (), reason='Private contract details')
     with pytest.raises(RuntimeError) as error:
         backend.dispatch('approve', {**PARAMS})
     assert str(error.value) == message
     assert backend.instances[INSTANCE].lock.acquire(blocking=False)
     backend.instances[INSTANCE].lock.release()
+
+
+def test_shutdown_stops_rpc_requests_before_waiting_for_instance_cleanup(backend: webui.Backend) -> None:
+    stopped = threading.Event()
+    rpc_conn = SimpleNamespace(request_stop=Mock(side_effect=stopped.set), stop=Mock())
+    backend.data_conns[ChainID.ETHEREUM] = rpc_conn
+    for item in backend.instances.values():
+        item.tornado.un_init.side_effect = lambda: stopped.is_set() or pytest.fail('RPC still accepts work')
+    asyncio.run(backend.close())
+    assert backend.stopping
+    rpc_conn.request_stop.assert_called_once()
+    rpc_conn.stop.assert_called_once()
+
+
+def test_shutdown_during_rpc_start_does_not_create_wallet_or_pool(backend: webui.Backend,
+                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    entered, release = threading.Event(), threading.Event()
+
+    def start_connection() -> bool:
+        entered.set()
+        assert release.wait(3)
+        return True
+
+    data_conn = SimpleNamespace(start=Mock(side_effect=start_connection), request_stop=Mock(), stop=Mock())
+    factory, constructor = Mock(return_value=data_conn), Mock()
+    monkeypatch.setattr(webui.rpc, 'Connection', factory)
+    monkeypatch.setattr(webui, 'Tornado', constructor)
+
+    async def scenario() -> None:
+        starting = asyncio.create_task(backend.start())
+        try:
+            assert await asyncio.to_thread(entered.wait, 1)
+            backend.request_stop()
+            assert backend.stopping
+            data_conn.request_stop.assert_called_once()
+        finally:
+            release.set()
+            await starting
+            await backend.close()
+
+    asyncio.run(scenario())
+    factory.assert_called_once()
+    constructor.assert_not_called()
+    data_conn.stop.assert_called_once()
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX SIGINT handler')
+@pytest.mark.parametrize('repeated', [False, True])
+def test_sigint_marks_shutdown_before_server_exit_and_finishes_cleanup(repeated: bool) -> None:
+    script = r"""
+import asyncio
+from contextlib import asynccontextmanager
+import webui
+
+class Backend:
+    stopping = False
+    async def start(self):
+        print('READY', flush=True)
+        while not self.stopping:
+            await asyncio.sleep(.01)
+        await asyncio.sleep(.2)
+    def request_stop(self):
+        self.stopping = True
+    async def close(self):
+        assert self.stopping
+        print('CLOSED', flush=True)
+
+backend = Backend()
+webui.Backend = lambda chains: backend
+webui.config.WEBUI_SERVE_UI = False
+webui.log.info = lambda tag, message: print(message, flush=True)
+@asynccontextmanager
+async def server(*args, **kwargs):
+    yield
+    assert backend.stopping
+webui.serve = server
+asyncio.run(webui.run())
+"""
+    process = subprocess.Popen([sys.executable, '-u', '-c', script], cwd=Path(webui.__file__).parent,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        # Read one byte at a time: TextIO buffering must not hide READY from select().
+        ready = b''
+        deadline = time.monotonic() + 10
+        while b'READY\n' not in ready and time.monotonic() < deadline:
+            readable, _, _ = select.select([process.stdout], [], [], max(0, deadline - time.monotonic()))
+            assert readable, 'WebUI subprocess did not start'
+            byte = os.read(process.stdout.fileno(), 1)
+            assert byte, 'WebUI subprocess exited before READY'
+            ready += byte
+        assert b'READY\n' in ready
+        process.send_signal(signal.SIGINT)
+        if repeated:
+            time.sleep(.03)
+            process.send_signal(signal.SIGINT)
+        output, errors = process.communicate(timeout=5)
+        assert process.returncode == 0, errors
+        assert output.count('Shutting down;') == 1
+        assert 'CLOSED' in output
+        assert 'Shutdown complete.' in output
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate()

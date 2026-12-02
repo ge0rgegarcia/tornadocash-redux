@@ -22,26 +22,28 @@ HASH = HexBytes('0x' + '44' * 32)
 
 @pytest.fixture
 def environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
-    instances, connections, notes = [], {}, []
+    instances, wallet_conns, data_conns, notes = [], {}, {}, []
     sync_steps: list[tuple[str, ChainID, Symbol]] = []
     key = object.__new__(Key)
     monkeypatch.setattr(Key, 'eth_address', lambda self: ACCOUNT)
     monkeypatch.setattr(cli.config, 'BACKUP_DIR', str(tmp_path))
-    monkeypatch.setattr(cli.config, 'RPC_URLS', {chain: 'mock://' + chain.name for chain in ChainID})
+    monkeypatch.setattr(cli.config, 'RPC_URLS_DATA', {chain: 'mock://data/' + chain.name for chain in ChainID}, raising=False)
+    monkeypatch.setattr(cli.config, 'RPC_URLS_WALLET', {chain: 'mock://wallet/' + chain.name for chain in ChainID}, raising=False)
     monkeypatch.setattr(cli.helper_func, 'wait', lambda _: None)
     monkeypatch.setattr(cli.log, 'info', Mock())
     monkeypatch.setattr(cli.log, 'warn', Mock())
     monkeypatch.setattr(cli.log, 'error', Mock())
 
-    def connection(chain, url):
-        result = SimpleNamespace(start=Mock(return_value=True), stop=Mock(),
+    def make_conn(chain, url):
+        result = SimpleNamespace(url=url, start=Mock(return_value=True), stop=Mock(),
                                  transaction_receipt=Mock(return_value={'blockNumber': 10, 'status': 1, 'contractAddress': DEPLOYED}),
                                  transaction_revert_reason=Mock(return_value=None))
-        connections[chain] = result
+        targets = data_conns if url == cli.config.RPC_URLS_DATA[chain] else wallet_conns
+        targets[chain] = result
         return result
 
-    def tornado(chain: ChainID, symbol: Symbol, unit: TornadoUnit, connection: SimpleNamespace,
-                *, reader: ChainReader | None = None) -> SimpleNamespace:
+    def tornado(chain: ChainID, symbol: Symbol, unit: TornadoUnit, wallet_conn: SimpleNamespace | None = None,
+                *, data_conn: SimpleNamespace | None = None, reader: ChainReader | None = None) -> SimpleNamespace:
         def start_sync(*, start_gate: Event) -> bool:
             assert not start_gate.is_set()
             result.start_gate = start_gate
@@ -54,7 +56,7 @@ def environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamesp
             return True
 
         result: SimpleNamespace = SimpleNamespace(
-            chain=chain, symbol=symbol, unit=unit, connection=connection,
+            chain=chain, symbol=symbol, unit=unit, wallet_conn=wallet_conn, data_conn=data_conn,
             reader=reader, poller=SimpleNamespace(wait_sync=Mock(side_effect=wait_sync)),
             meta=SimpleNamespace(decimals={symbol: 18}), token_contract=object(),
             init=Mock(return_value=True), un_init=Mock(),
@@ -72,7 +74,7 @@ def environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamesp
         notes.append(result)
         return result
 
-    monkeypatch.setattr(cli.rpc, 'Connection', connection)
+    monkeypatch.setattr(cli.rpc, 'Connection', make_conn)
     monkeypatch.setattr(cli, 'Tornado', tornado)
     monkeypatch.setattr(Note, 'create', note)
     monkeypatch.setattr(Note, 'to_text', lambda chain, symbol, unit, note: 'note-' + note.commitment.hex())
@@ -85,8 +87,8 @@ def environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamesp
     for name, callback in [('deposit_tx', deposit), ('withdraw_tx', withdraw), ('approve_tx', approve), ('send', send),
                            ('deploy_tx', deploy)]:
         monkeypatch.setattr(cli.batch_tx, name, callback)
-    return SimpleNamespace(key=key, path=tmp_path, instances=instances, connections=connections, notes=notes,
-                           sync_steps=sync_steps,
+    return SimpleNamespace(key=key, path=tmp_path, instances=instances, wallet_conns=wallet_conns, notes=notes,
+                           sync_steps=sync_steps, data_conns=data_conns,
                            deploy=deploy, deposit=deposit, withdraw=withdraw, approve=approve, send=send)
 
 
@@ -111,8 +113,11 @@ def test_deposit_saves_every_note_before_one_transaction_per_chain(environment: 
         instance.init.assert_called_once_with(sync_only=True)
         instance.un_init.assert_called_once()
         instance.deposit.assert_not_called()
-    assert all(connection.stop.call_count == 1 for connection in env.connections.values())
-    assert all(connection.transaction_revert_reason.call_count == 0 for connection in env.connections.values())
+    assert all(wallet_conn.stop.call_count == 1 for wallet_conn in env.wallet_conns.values())
+    assert all(wallet_conn.transaction_revert_reason.call_count == 0 for wallet_conn in env.wallet_conns.values())
+    assert set(env.wallet_conns) == {ChainID.ETHEREUM, ChainID.BSC}
+    assert not env.data_conns
+    assert all(instance.wallet_conn is env.wallet_conns[instance.chain] for instance in env.instances)
 
 
 def test_mixed_deposit_deploys_and_confirms_approvals_before_deposit(environment: SimpleNamespace) -> None:
@@ -130,7 +135,7 @@ def test_mixed_deposit_deploys_and_confirms_approvals_before_deposit(environment
 
     def send(tornado, tx, key):
         events.append(tx['kind'])
-        tornado.connection.transaction_receipt.side_effect = receipt
+        tornado.wallet_conn.transaction_receipt.side_effect = receipt
         return HASH
 
     def receipt(tx_hash):
@@ -178,7 +183,7 @@ def test_preparation_failure_stops_deposits(environment: SimpleNamespace, operat
     def send(tornado, tx, key):
         if tx['kind'] == operation and failure == 'signing':
             return None
-        tornado.connection.transaction_receipt.return_value = {
+        tornado.wallet_conn.transaction_receipt.return_value = {
             'blockNumber': 10, 'status': 0 if tx['kind'] == operation else 1, 'contractAddress': DEPLOYED,
         }
         return HASH
@@ -190,7 +195,7 @@ def test_preparation_failure_stops_deposits(environment: SimpleNamespace, operat
         env.approve.assert_not_called()
     assert len(list(env.path.glob('*.txt'))) == 2
     assert env.instances[0].un_init.call_count == 1
-    assert env.connections[ChainID.ETHEREUM].stop.call_count == 1
+    assert env.wallet_conns[ChainID.ETHEREUM].stop.call_count == 1
 
 
 @pytest.mark.parametrize('operation', ['deploy', 'approve', 'deposit'])
@@ -205,7 +210,7 @@ def test_erc20_batch_receipt_timeout_keeps_notes(environment: SimpleNamespace, m
 
     def send(tornado, tx, key):
         receipt = None if tx['kind'] == operation else {'blockNumber': 10, 'status': 1, 'contractAddress': DEPLOYED}
-        tornado.connection.transaction_receipt.return_value = receipt
+        tornado.wallet_conn.transaction_receipt.return_value = receipt
         return HASH
 
     monkeypatch.setattr(cli, 'monotonic', lambda: elapsed)
@@ -225,21 +230,21 @@ def test_failed_batch_receipt_logs_failure_and_keeps_notes(environment: SimpleNa
     env = environment
 
     def send(tornado, transaction, key):
-        tornado.connection.transaction_receipt.return_value = {
+        tornado.wallet_conn.transaction_receipt.return_value = {
             'blockNumber': 10, 'status': int(transaction['kind'] != 'deposit'), 'contractAddress': DEPLOYED,
         }
         return HASH
 
     env.send.side_effect = send
     cli.deposit_batch(env.key, str({'ethereum': {symbol: {unit: 2}}}))
-    connection = env.connections[ChainID.ETHEREUM]
-    connection.transaction_revert_reason.assert_not_called()
+    wallet_conn = env.wallet_conns[ChainID.ETHEREUM]
+    wallet_conn.transaction_revert_reason.assert_not_called()
     message = cli.log.error.call_args.args[1]
     assert message == f'Deposit transaction failed, tx_hash: {HASH.to_0x_hex()}'
     assert not any('Deposit transaction mined' in str(call.args) for call in cli.log.info.call_args_list)
     assert len(list(env.path.glob('*.txt'))) == 2
     assert all(instance.un_init.call_count == 1 for instance in env.instances)
-    connection.stop.assert_called_once()
+    wallet_conn.stop.assert_called_once()
 
 
 @pytest.mark.parametrize('contract_address', [None, 'invalid'])
@@ -247,7 +252,7 @@ def test_missing_deployment_address_stops_before_approval(environment: SimpleNam
     env = environment
 
     def send(tornado, tx, key):
-        tornado.connection.transaction_receipt.return_value = {
+        tornado.wallet_conn.transaction_receipt.return_value = {
             'blockNumber': 10, 'status': 1, 'contractAddress': contract_address,
         }
         return HASH
@@ -284,7 +289,7 @@ def test_failed_pool_initialization_aborts_chain_and_cleans_up(environment: Simp
     cli.deposit_batch(env.key, "{'ethereum':{'eth':{'1':2}}}")
     env.send.assert_not_called()
     env.instances[0].un_init.assert_called_once()
-    env.connections[ChainID.ETHEREUM].stop.assert_called_once()
+    env.wallet_conns[ChainID.ETHEREUM].stop.assert_called_once()
 
 
 def _withdrawal_notes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -313,7 +318,16 @@ def test_wallet_withdraw_combines_pools_and_splits_chains(environment: SimpleNam
         ('start', ChainID.BSC, Symbol.BNB), ('wait', ChainID.BSC, Symbol.BNB),
     ]
     assert all(instance.withdraw.call_count == 0 and instance.un_init.call_count == 1 for instance in env.instances)
-    assert all(connection.stop.call_count == 1 for connection in env.connections.values())
+    assert all(wallet_conn.stop.call_count == 1 for wallet_conn in env.wallet_conns.values())
+    assert set(env.data_conns) == set(env.wallet_conns) == {ChainID.ETHEREUM, ChainID.BSC}
+    for instance in env.instances:
+        assert instance.wallet_conn is env.wallet_conns[instance.chain]
+        assert instance.data_conn is env.data_conns[instance.chain]
+        assert instance.reader.data_conn is instance.data_conn
+        assert instance.wallet_conn is not instance.data_conn
+    for data_conn in env.data_conns.values():
+        data_conn.transaction_receipt.assert_not_called()
+        data_conn.stop.assert_called_once()
 
 
 def test_relayer_withdraw_still_submits_each_note(environment: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -325,8 +339,8 @@ def test_relayer_withdraw_still_submits_each_note(environment: SimpleNamespace, 
                for instance in env.instances for call in instance.withdraw.call_args_list)
     env.withdraw.assert_not_called()
     env.send.assert_not_called()
-    assert env.connections[ChainID.ETHEREUM].transaction_receipt.call_count == 3
-    env.connections[ChainID.ETHEREUM].transaction_revert_reason.assert_not_called()
+    assert env.wallet_conns[ChainID.ETHEREUM].transaction_receipt.call_count == 3
+    env.wallet_conns[ChainID.ETHEREUM].transaction_revert_reason.assert_not_called()
     assert env.instances[0].reader is env.instances[1].reader
     assert env.sync_steps == [
         ('start', ChainID.ETHEREUM, Symbol.ETH), ('start', ChainID.ETHEREUM, Symbol.DAI),
@@ -350,7 +364,13 @@ def test_sync_all_pools_are_started_with_shared_sources(environment: SimpleNames
         instance.init.assert_called_once_with(sync_only=True)
         instance.stop_sync.assert_called_once()
         instance.un_init.assert_called_once()
-    assert all(connection.stop.call_count == 1 for connection in environment.connections.values())
+    assert not environment.wallet_conns
+    assert set(environment.data_conns) == {ChainID.ETHEREUM, ChainID.BSC}
+    for instance in environment.instances:
+        assert instance.wallet_conn is None
+        assert instance.data_conn is environment.data_conns[instance.chain]
+        assert instance.reader.data_conn is instance.data_conn
+    assert all(data_conn.stop.call_count == 1 for data_conn in environment.data_conns.values())
 
 
 def test_interrupt_during_batch_sync_start_releases_workers(environment: SimpleNamespace,
@@ -374,7 +394,7 @@ def test_interrupt_during_batch_sync_start_releases_workers(environment: SimpleN
     eth.stop_sync.assert_called_once()
     dai.stop_sync.assert_not_called()
     assert all(pool.un_init.call_count == 1 for pool in environment.instances)
-    environment.connections[ChainID.ETHEREUM].stop.assert_called_once()
+    environment.wallet_conns[ChainID.ETHEREUM].stop.assert_called_once()
     environment.withdraw.assert_not_called()
     environment.send.assert_not_called()
 
@@ -401,14 +421,14 @@ def test_failed_sync_prevents_any_batch_withdrawal(
         tornado.withdraw.assert_not_called()
         tornado.stop_sync.assert_called_once()
         tornado.un_init.assert_called_once()
-    environment.connections[ChainID.ETHEREUM].stop.assert_called_once()
+    environment.wallet_conns[ChainID.ETHEREUM].stop.assert_called_once()
 
 
 def test_sync_keep_waits_for_healthy_pool_after_another_stops(environment: SimpleNamespace,
                                                            monkeypatch: pytest.MonkeyPatch) -> None:
-    connection: SimpleNamespace = cli.rpc.Connection(ChainID.ETHEREUM, 'mock://ETHEREUM')
-    eth       : SimpleNamespace = cli.Tornado(ChainID.ETHEREUM, Symbol.ETH, TornadoUnit.UNIT_1, connection)
-    dai       : SimpleNamespace = cli.Tornado(ChainID.ETHEREUM, Symbol.DAI, TornadoUnit.UNIT_100, connection)
+    wallet_conn: SimpleNamespace = cli.rpc.Connection(ChainID.ETHEREUM, 'mock://ETHEREUM')
+    eth       : SimpleNamespace = cli.Tornado(ChainID.ETHEREUM, Symbol.ETH, TornadoUnit.UNIT_1, wallet_conn)
+    dai       : SimpleNamespace = cli.Tornado(ChainID.ETHEREUM, Symbol.DAI, TornadoUnit.UNIT_100, wallet_conn)
     eth.poller.is_started = Mock(return_value=False)
     dai.poller.is_started = Mock(side_effect=[True, False])
     sleep: Mock = Mock()
@@ -427,14 +447,14 @@ def test_relayer_withdraw_failed_receipt_reports_failure_and_cleans_up(environme
     _withdrawal_notes(monkeypatch)
     factory = cli.rpc.Connection
 
-    def connection(*args):
+    def make_conn(*args):
         result = factory(*args)
         result.transaction_receipt.return_value = {'blockNumber': 10, 'status': 0}
         return result
 
-    monkeypatch.setattr(cli.rpc, 'Connection', connection)
+    monkeypatch.setattr(cli.rpc, 'Connection', make_conn)
     cli.withdraw_batch('one', RECIPIENT, 'https://relayer.example')
-    current = env.connections[ChainID.ETHEREUM]
+    current = env.wallet_conns[ChainID.ETHEREUM]
     current.transaction_receipt.assert_called_once_with(HASH)
     current.transaction_revert_reason.assert_not_called()
     message = cli.log.error.call_args.args[1]

@@ -1,6 +1,6 @@
 from eth_abi import encode
 from hexbytes import HexBytes
-from threading import Event
+from threading import Event, Thread
 from unittest.mock import Mock
 from web3.exceptions import ContractCustomError, ContractLogicError, ContractPanicError
 import pytest
@@ -131,3 +131,73 @@ def test_rpc_worker_preserves_contract_revert_reason(connection, asynchronous):
     assert result.reason == 'Token mismatch'
     assert result.msg == str(error)
     assert str(result) == 'EXECUTION_REVERTED'
+
+
+def test_stop_finishes_queued_callers_without_executing_them(monkeypatch):
+    instance = rpc.Connection(ChainID.SEPOLIA, 'http://127.0.0.1:1')
+    release, entered = Event(), Event()
+    original = instance.work_loop
+
+    def delayed_worker():
+        entered.set()
+        assert release.wait(3)
+        original()
+
+    monkeypatch.setattr(instance, 'work_loop', delayed_worker)
+    assert instance.start() and entered.wait(1)
+    action, callback = Mock(), Mock()
+    results = []
+    caller = Thread(target=lambda: results.append(instance.run_sync(action, 'queued', ())))
+    instance.run_async(action, 'queued async', (), callback)
+    caller.start()
+    try:
+        with instance.condition:
+            assert instance.condition.wait_for(lambda: len(instance.tasks) == 2, 1)
+        instance.request_stop()
+        release.set()
+        instance.stop()
+        caller.join(1)
+        assert not caller.is_alive()
+        assert results[0].code == rpc.ErrorCode.RPC_NOT_STARTED
+        assert callback.call_args.args[0].code == rpc.ErrorCode.RPC_NOT_STARTED
+        action.assert_not_called()
+        assert instance.tasks == []
+    finally:
+        release.set()
+        instance.stop()
+        # Unblock the caller even when a future worker regression skips its queued task.
+        for task in instance.tasks[:]:
+            task()
+        caller.join(1)
+
+
+def test_shutdown_waits_for_active_request_and_rejects_queued_requests(connection):
+    entered, release, pending_done = Event(), Event(), Event()
+    results, pending = [], []
+
+    def action():
+        entered.set()
+        assert release.wait(3)
+        return 123
+
+    caller = Thread(target=lambda: results.append(connection.run_sync(action, 'active', ())))
+    caller.start()
+    assert entered.wait(1)
+    queued = Mock()
+    connection.run_async(queued, 'queued', (), lambda result: (pending.append(result), pending_done.set()))
+    connection.request_stop()
+    rejected = connection.run_sync(queued, 'after shutdown', ())
+    assert rejected.code == rpc.ErrorCode.RPC_NOT_STARTED
+    connection.run_async(queued, 'async after shutdown', (), pending.append)
+    try:
+        assert not pending_done.is_set()
+        assert connection.worker.is_alive()
+    finally:
+        release.set()
+        caller.join(1)
+        connection.stop()
+    assert results == [123]
+    assert pending_done.is_set()
+    assert len(pending) == 2
+    assert all(result.code == rpc.ErrorCode.RPC_NOT_STARTED for result in pending)
+    queued.assert_not_called()
