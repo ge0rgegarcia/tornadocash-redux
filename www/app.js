@@ -249,11 +249,11 @@ async function updateDepositBalance() {
     const address = account;
     const chain = pool()?.chain_id;
     const matchingNetwork = Number(walletChain) === chain;
-    const key = JSON.stringify([address.toLowerCase(), chain, walletChain, [...tokens.keys()]]);
+    const key = JSON.stringify([address.toLowerCase(), chain, walletChain, [...tokens.keys()], busy && !matchingNetwork]);
     if (balanceView?.key !== key || balanceView.provider !== provider) {
         balanceView = { key, provider, refreshAt: 0 };
-        output.textContent = !address ? 'Connect wallet' : !tokens.size ? '—' : !walletChain ? 'Loading…'
-            : matchingNetwork ? 'Loading…' : 'Switch network in wallet';
+        output.textContent = !address ? 'Connect wallet' : !tokens.size ? '—' : !walletChain || matchingNetwork ? 'Loading…'
+            : busy ? 'Switching network…' : 'Switch network in wallet';
     }
     const view = balanceView;
     if (!provider || !address || !tokens.size || !matchingNetwork || busy || $('deposit-panel').hidden || Date.now() < view.refreshAt) return;
@@ -787,10 +787,14 @@ for (const type of ['input', 'change', 'click']) $('deposit-panel').addEventList
     if (!busy && !draft && (type !== 'click' || event.target.closest('#add-deposit-group, .deposit-group button'))) message('');
 });
 $('network').onchange = () => {
-    selected = snapshot.instances.find((item) => String(item.chain_id) === $('network').value)?.id || '';
-    depositGroups = [];
-    clearWithdrawalResults();
-    renderPools(); renderStatus(); renderWithdrawalCount();
+    if (busy || draft) { $('network').value = String(pool()?.chain_id || ''); return; }
+    return run(async () => {
+        selected = snapshot.instances.find((item) => String(item.chain_id) === $('network').value)?.id || '';
+        depositGroups = [];
+        clearWithdrawalResults();
+        renderPools(); renderStatus(); renderWithdrawalCount();
+        if (provider && account && pool()) await wallet(pool());
+    });
 };
 $('add-deposit-group').onclick = () => { depositGroups.push({ instance: selected, count: 1 }); renderDepositGroups(); };
 for (const name of ['deposit', 'withdraw']) for (const mode of ['single', 'batch']) $(`${name}-${mode}`).onclick = () => {
