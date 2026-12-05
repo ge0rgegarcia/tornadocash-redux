@@ -8,7 +8,7 @@ const pending = new Map();
 let socket, sequence = 0, snapshot = { instances: [] };
 let selected = '', poolList = '', account = '', walletChain = '', busy = false, draft = null;
 let lastLogId = 0, firstLogs = true;
-let provider;
+let provider, walletChainRevision = 0;
 const providers = new WeakSet();
 let depositGroups = [], withdrawalResults = [], progressPrefix = '';
 let balanceView;
@@ -619,6 +619,18 @@ async function walletRequest(walletProvider, method, params, failure) {
     }
 }
 
+async function refreshWalletChain(currentProvider) {
+    if (provider !== currentProvider) throw new Error('Wallet connection changed. Please retry.');
+    const revision = ++walletChainRevision;
+    const chainId = await walletRequest(currentProvider, 'eth_chainId', [], 'Could not read wallet network.');
+    if (provider !== currentProvider) throw new Error('Wallet connection changed. Please retry.');
+    if (revision === walletChainRevision) {
+        walletChain = chainId;
+        updateControls();
+    }
+    return walletChain;
+}
+
 async function wallet(instance) {
     if (!provider) {
         if (window.ethereum) bindWallet(window.ethereum);
@@ -635,10 +647,12 @@ async function wallet(instance) {
     if (instance) {
         const chainId = `0x${instance.chain_id.toString(16)}`;
         message('Checking wallet network…');
-        const current = await walletRequest(currentProvider, 'eth_chainId', [], 'Could not read wallet network.');
-        if (current.toLowerCase() !== chainId) {
+        let current = await refreshWalletChain(currentProvider);
+        if (Number(current) !== instance.chain_id) {
             message(`Confirm the switch to ${instance.chain} in your wallet…`);
             await walletRequest(currentProvider, 'wallet_switchEthereumChain', [{ chainId }], 'Could not switch wallet network.');
+            current = await refreshWalletChain(currentProvider);
+            if (Number(current) !== instance.chain_id) throw new Error(`Wallet network did not switch to ${instance.chain}. Please try again.`);
         }
     }
     const address = (await walletRequest(currentProvider, 'eth_accounts', [], 'Could not read wallet account.'))[0] || '';
@@ -1144,17 +1158,18 @@ function walletChains() {
 }
 
 function bindWallet(next) {
+    walletChainRevision++;
     provider = next;
     account = walletChain = '';
     if (!next) { updateControls(); return; }
     if (!providers.has(next)) {
         providers.add(next);
         next.on?.('accountsChanged', (accounts) => { if (provider === next) { account = accounts[0] || ''; updateControls(); } });
-        next.on?.('chainChanged', (chainId) => { if (provider === next) { walletChain = chainId; updateControls(); } });
+        next.on?.('chainChanged', (chainId) => { if (provider === next) { walletChainRevision++; walletChain = chainId; updateControls(); } });
         next.on?.('disconnect', () => { if (provider === next) { bindWallet(null); message('Wallet disconnected. Please reconnect.', true); } });
     }
     next.request({ method: 'eth_accounts' }).then((accounts) => { if (provider === next) { account = accounts[0] || ''; updateControls(); } }).catch(() => {});
-    next.request({ method: 'eth_chainId' }).then((chainId) => { if (provider === next) { walletChain = chainId; updateControls(); } }).catch(() => {});
+    refreshWalletChain(next).catch(() => {});
 }
 window.addEventListener('ethereum#initialized', () => { if (!provider) bindWallet(window.ethereum); });
 bindWallet(window.ethereum);
