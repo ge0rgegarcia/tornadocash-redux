@@ -16,7 +16,7 @@ from web3.datastructures import AttributeDict
 from web3.eth import Eth
 from web3.exceptions import BadResponseFormat, ContractLogicError, TooManyRequests
 from web3.middleware import ExtraDataToPOAMiddleware
-from web3.types import LogReceipt, Nonce, TxData, TxParams, TxReceipt, Wei
+from web3.types import BlockData, BlockIdentifier, LogReceipt, Nonce, TxData, TxParams, TxReceipt, Wei
 import re
 import threading
 
@@ -172,10 +172,10 @@ def _exception_reason(error: Exception) -> str | None:
     return decoded or error.message or 'Execution reverted without return data.'
 
 
-def contract_call(contract: Contract, method: str, *args) -> Any | Error:
+def contract_call(contract: Contract, method: str, *args, block_identifier: BlockIdentifier = 'latest') -> Any | Error:
     try:
         func = contract.get_function_by_name(method)
-        result: Any = func(*args).call()
+        result: Any = func(*args).call(block_identifier=block_identifier)
         return result
     except Exception as e:
         return _provider_error(e, (contract.address, method, args))
@@ -228,6 +228,12 @@ class Interface(object):
     def remote_chain_id(self) -> int | Error:
         raise NotImplementedError
 
+    def balance(self, address: ChecksumAddress, *, block: BlockIdentifier = 'latest') -> Wei | Error:
+        raise NotImplementedError
+
+    def block(self, block_identifier: BlockIdentifier = 'latest') -> BlockData | Error:
+        raise NotImplementedError
+
     def log_receipt(self, contract_address: LogAddresses, blk_num_from: int, blk_num_to: int, event_hash: LogTopics,
                     callback: Callable[[list[LogReceipt] | Error], None] | None = None) -> list[LogReceipt] | Error | None:
         raise NotImplementedError
@@ -264,6 +270,7 @@ class Connection(Interface):
         self.condition  : threading.Condition   = threading.Condition(self.mutex)
         self.tasks      : list[Callable]        = []
         self.worker     : threading.Thread|None = None
+        self._chain_id  : int | None            = None
         log.debug(self.TAG, 'Initialized RPC connection')
 
     def start(self) -> bool:
@@ -275,6 +282,7 @@ class Connection(Interface):
             self.stop()
         else:
             log.debug(self.TAG, f'start({self})')
+        self._chain_id = None
         if self.url.startswith('http'):
             provider: HTTPProvider                       = Web3.HTTPProvider(self.url)
             retry   : ExceptionRetryConfiguration | None = provider.exception_retry_configuration
@@ -308,12 +316,14 @@ class Connection(Interface):
     def stop(self) -> None:
         self.request_stop()
         if self.worker is None:
+            self._chain_id = None
             log.debug(self.TAG, f'stop({self}) already stopped')
             return
         log.debug(self.TAG, f'stop({self}) shutting down')
         self.worker.join()
         self.worker = None
         self.w3 = None
+        self._chain_id = None
         log.debug(self.TAG, f'stop({self}) done')
 
     def gas_price(self, callback: Callable[[Wei | Error], None] = None) -> Wei | Error | None:
@@ -359,6 +369,9 @@ class Connection(Interface):
             return Error(ErrorCode.RPC_NOT_STARTED, ())
 
         def read() -> int | Error:
+            cached: int | None = getattr(self, '_chain_id', None)
+            if cached is not None:
+                return cached
             try:
                 # self.w3.eth.chain_id is the configured chain, not a remote read.
                 value: object = self.w3.manager.request_blocking('eth_chainId', [])
@@ -367,11 +380,32 @@ class Connection(Interface):
             if isinstance(value, str) and re.fullmatch(r'0x[0-9a-fA-F]+', value):
                 value = int(value, 16)
             if type(value) is int and value > 0:
+                self._chain_id = value
                 return value
             return Error(ErrorCode.RPC_INVALID_RESPONSE, ())
 
         result: int | Error | None = self.run_sync(read, 'remote_chain_id()', ())
         return result if result is not None else Error(ErrorCode.RPC_NOT_STARTED, ())
+
+    def balance(self, address: ChecksumAddress, *, block: BlockIdentifier = 'latest') -> Wei | Error:
+        call_param: tuple[Any, ...] = (address, block)
+        if self.turn_off:
+            return Error(ErrorCode.RPC_NOT_STARTED, call_param)
+        result: Wei | Error | None = self.run_sync(
+            lambda: self.w3.eth.get_balance(address, block),
+            f'balance(address={address}, block={block})', call_param,
+        )
+        return result if result is not None else Error(ErrorCode.RPC_NOT_STARTED, call_param)
+
+    def block(self, block_identifier: BlockIdentifier = 'latest') -> BlockData | Error:
+        call_param: tuple[Any, ...] = (block_identifier,)
+        if self.turn_off:
+            return Error(ErrorCode.RPC_NOT_STARTED, call_param)
+        result: BlockData | Error | None = self.run_sync(
+            lambda: self.w3.eth.get_block(block_identifier, full_transactions=False),
+            f'block(block_identifier={block_identifier})', call_param,
+        )
+        return result if result is not None else Error(ErrorCode.RPC_NOT_STARTED, call_param)
 
     def log_receipt(self, contract_address: LogAddresses, blk_num_from: int, blk_num_to: int, event_hash: LogTopics,
                     callback: Callable[[list[LogReceipt] | Error], None] | None = None) -> list[LogReceipt] | Error | None:
