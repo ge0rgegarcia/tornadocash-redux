@@ -25,6 +25,7 @@ def note() -> Note:
 
 @pytest.fixture
 def tornado(monkeypatch: pytest.MonkeyPatch) -> pool.Tornado:
+    monkeypatch.setattr(pool.check, 'DatabaseCheck', Mock(return_value=SimpleNamespace(check=Mock(return_value=True))))
     instance: pool.Tornado = object.__new__(pool.Tornado)
     instance.wallet_external     : bool = True
     instance.data_external: bool = True

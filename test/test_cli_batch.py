@@ -364,13 +364,14 @@ def test_sync_all_pools_are_started_with_shared_sources(environment: SimpleNames
         instance.init.assert_called_once_with(sync_only=True)
         instance.stop_sync.assert_called_once()
         instance.un_init.assert_called_once()
-    assert not environment.wallet_conns
+    assert set(environment.wallet_conns) == {ChainID.ETHEREUM, ChainID.BSC}
     assert set(environment.data_conns) == {ChainID.ETHEREUM, ChainID.BSC}
     for instance in environment.instances:
-        assert instance.wallet_conn is None
+        assert instance.wallet_conn is environment.wallet_conns[instance.chain]
         assert instance.data_conn is environment.data_conns[instance.chain]
         assert instance.reader.data_conn is instance.data_conn
     assert all(data_conn.stop.call_count == 1 for data_conn in environment.data_conns.values())
+    assert all(wallet_conn.stop.call_count == 1 for wallet_conn in environment.wallet_conns.values())
 
 
 def test_interrupt_during_batch_sync_start_releases_workers(environment: SimpleNamespace,

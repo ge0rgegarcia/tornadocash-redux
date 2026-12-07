@@ -9,7 +9,7 @@ from web3.types import Nonce, TxParams, Wei
 import threading
 
 from . import relayer, wallet
-from blockchain import database, rpc
+from blockchain import check, database, rpc
 from blockchain.sync import ChainReader, EventDeposit, EventWithdraw, PoolPoller
 from util import helper_func, log
 from util.helper_func import get_symbol_type, unit_to_wei, wait
@@ -52,6 +52,7 @@ class Tornado(PoolPoller.Handler):
         self.data_external      : bool                         = self.data_conn is not None
         self.wallet_external    : bool                         = wallet_conn is not None  # If True, the RPC connection is managed outside
         self.initialized        : bool                         = False
+        self.database_damaged   : bool                         = False
         self.sync_only          : bool                         = False  # If True, only sync events; withdrawal is unavailable
         self.db                 : database.Interface           = database.create(database.Backend.SQLITE)
         self.meta               : Metadata                     = helper_func.load_metadata()[chain]
@@ -126,12 +127,23 @@ class Tornado(PoolPoller.Handler):
             elif not rpc_conn.started():
                 log.error(self.tag, 'The external RPC connection is not started')
                 return False
+        # Verify saved history before opening a writable database or starting polling.
+        try:
+            verifier = check.DatabaseCheck(self.chain, self.symbol, self.unit, self.data_conn, self.wallet_conn)
+            if not verifier.check():
+                self.database_damaged = verifier.damaged
+                self._stop_connections()
+                return False
+        except (check.VerificationError, OSError, ValueError) as error:
+            log.error(self.tag, f'Database verification failed: {error}')
+            self._stop_connections()
+            return False
         # Open database
         if not self.db.open(self.chain, self.symbol, self.unit):
             log.error(self.tag, f'Opening database failed for {self.chain}_{self.unit}{self.symbol}')
             return False
         # Check integrity
-        if not self.db.check_integrity():
+        if not self.db.check_integrity(full=False):
             log.error(self.tag, 'init() failed to check database integrity')
             self.db.close()
             return False

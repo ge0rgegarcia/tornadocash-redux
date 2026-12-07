@@ -93,6 +93,8 @@ Or, sync all deployments:
 
 It is recommended to keep the program running to stay synchronized with the blockchain, simply add a `--keep` option to `--sync` or `--sync_all` command.  
 
+To check and repair all databases serially, stop the WebUI and other sync processes, then run `python cli.py --db_fix`. Repairs preserve the saved synchronization target and keep original backups in `db/.db_fix_backups/`.
+
 ### RPC Service (Optional)
 
 Configure `RPC_URLS_DATA` for blockchain synchronization and `RPC_URLS_WALLET` for contract calls and wallet transactions in `config.py`.

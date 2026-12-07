@@ -19,7 +19,7 @@ import re
 import signal
 import threading
 
-from blockchain import rpc
+from blockchain import check, rpc
 from blockchain.sync import ChainReader, EventDeposit, EventWithdraw
 from core import batch_tx
 from core.pool import Tornado
@@ -144,14 +144,24 @@ class Backend:
                 if self.stopping:
                     return
                 reader: ChainReader = ChainReader(data_conn, expected_chain_id=chain.value)
-                await asyncio.gather(*(asyncio.to_thread(self._start, item, reader) for item in items))
+                results: list[Any] = await asyncio.gather(*(asyncio.to_thread(self._start, item, reader) for item in items),
+                                                         return_exceptions=True)
+                for result in results:
+                    if isinstance(result, BaseException):
+                        raise result
+            except check.CorruptionError:
+                raise
             except Exception:
                 message: str = 'RPC initialization failed.'
                 log.error('WebUI', f'{chain_to_string(chain)}: {message}')
                 for item in items:
                     item.error = message
         # Then starts core.Tornado
-        await asyncio.gather(*(start_chain(chain) for chain in {item.chain for item in self.instances.values()}))
+        results: list[Any] = await asyncio.gather(*(start_chain(chain) for chain in {item.chain for item in self.instances.values()}),
+                                                 return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
     def _start(self, item: Instance, reader: ChainReader) -> None:
         with item.lock:
@@ -165,6 +175,8 @@ class Backend:
                 wallet_conn: rpc.Connection = self.wallet_conns[chain]
                 tornado = Tornado(chain, item.symbol, item.unit, wallet_conn, data_conn=data_conn, reader=reader)
                 if not tornado.init(sync_only=True):
+                    if getattr(tornado, 'database_damaged', False):
+                        raise check.CorruptionError('Database corruption detected; run cli.py --db_fix before restarting.')
                     raise RuntimeError('Could not initialize database.')
                 totals: tuple[int, int] | None = tornado.db.get_event_counts()
                 if totals is None:
@@ -174,6 +186,12 @@ class Backend:
                 if not tornado.start_sync():
                     raise RuntimeError('Could not start synchronization.')
                 item.tornado = tornado
+            except check.CorruptionError:
+                self.request_stop()
+                item.error = 'Database corruption detected.'
+                if tornado is not None:
+                    tornado.un_init()
+                raise
             except Exception:
                 item.error = 'Instance initialization failed.'
                 log.error('WebUI', f'{chain_to_string(item.chain)} {item.unit.value} {item.symbol.value}: {item.error}')
@@ -736,6 +754,7 @@ async def run() -> None:
                 print(f'Web UI: http://{config.WEBUI_HOST}:{config.WEBUI_PORT}/?ws={ws}', flush=True)
             print(f'WebSocket: ws://{config.WEBUI_HOST}:{config.WEBUI_WS_PORT}', flush=True)
             startup = asyncio.create_task(backend.start())
+            startup.add_done_callback(lambda task: request_stop() if task.cancelled() or task.exception() is not None else None)
             await stop.wait()
     finally:
         request_stop()
@@ -758,5 +777,7 @@ if __name__ == '__main__':
         asyncio.run(run())
     except KeyboardInterrupt:
         pass
+    except check.CorruptionError:
+        raise SystemExit(1)
     finally:
         log.un_init()

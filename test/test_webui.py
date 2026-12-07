@@ -7,7 +7,7 @@ from http.client import HTTPConnection
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.asyncio.server import ServerConnection, serve
 import asyncio
@@ -1070,6 +1070,102 @@ def test_failed_connection_marks_all_instances_and_closes(backend: webui.Backend
     rpc_conns[failure_role].start.assert_called_once()
     for rpc_conn in rpc_conns.values():
         rpc_conn.stop.assert_called_once()
+
+
+def test_confirmed_database_corruption_propagates_and_closes_startup_connections(
+    backend: webui.Backend, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    item: webui.Instance = backend.instances[INSTANCE]
+    item.tornado = None
+    backend.instances = {INSTANCE: item}
+    data_conn = SimpleNamespace(start=Mock(return_value=True), request_stop=Mock(), stop=Mock())
+    wallet_conn = SimpleNamespace(start=Mock(return_value=True), request_stop=Mock(), stop=Mock())
+    monkeypatch.setattr(webui.rpc, 'Connection', lambda chain, url:
+                        data_conn if url == webui.config.RPC_URLS_DATA[chain] else wallet_conn)
+    tornado = SimpleNamespace(init=Mock(return_value=False), database_damaged=True,
+                              un_init=Mock(), start_sync=Mock())
+    monkeypatch.setattr(webui, 'Tornado', Mock(return_value=tornado))
+
+    async def scenario() -> None:
+        try:
+            with pytest.raises(webui.check.CorruptionError, match='corruption detected'):
+                await backend.start()
+        finally:
+            await backend.close()
+
+    asyncio.run(scenario())
+    assert backend.stopping
+    assert item.error == 'Database corruption detected.'
+    assert item.tornado is None
+    tornado.start_sync.assert_not_called()
+    tornado.un_init.assert_called_once_with()
+    data_conn.stop.assert_called_once_with()
+    wallet_conn.stop.assert_called_once_with()
+
+
+def test_ordinary_instance_initialization_failure_remains_nonfatal(
+    backend: webui.Backend, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    item: webui.Instance = backend.instances[INSTANCE]
+    item.tornado = None
+    backend.data_conns[item.chain] = SimpleNamespace()
+    backend.wallet_conns[item.chain] = SimpleNamespace()
+    tornado = SimpleNamespace(init=Mock(return_value=False), database_damaged=False,
+                              un_init=Mock(), start_sync=Mock())
+    monkeypatch.setattr(webui, 'Tornado', Mock(return_value=tornado))
+    backend._start(item, SimpleNamespace())
+    assert not backend.stopping
+    assert item.error == 'Instance initialization failed.'
+    tornado.start_sync.assert_not_called()
+    tornado.un_init.assert_called_once_with()
+
+
+@pytest.mark.parametrize('damaged', [False, True])
+def test_webui_run_stops_on_corruption_without_waiting_for_a_signal(
+    monkeypatch: pytest.MonkeyPatch, damaged: bool,
+) -> None:
+    started: asyncio.Event | None = None
+
+    async def start() -> None:
+        started.set()
+        if damaged:
+            raise webui.check.CorruptionError('Database corruption detected.')
+
+    backend = SimpleNamespace(start=AsyncMock(side_effect=start), request_stop=Mock(), close=AsyncMock())
+    monkeypatch.setattr(webui, 'Backend', lambda chains: backend)
+    monkeypatch.setattr(webui.config, 'WEBUI_SERVE_UI', False)
+    exited = Mock()
+
+    class Server:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            exited()
+
+    monkeypatch.setattr(webui, 'serve', lambda *args, **kwargs: Server())
+
+    async def scenario() -> None:
+        nonlocal started
+        started = asyncio.Event()
+        monkeypatch.setattr(asyncio.get_running_loop(), 'add_signal_handler', Mock())
+        task = asyncio.create_task(webui.run())
+        await asyncio.wait_for(started.wait(), 1)
+        if damaged:
+            with pytest.raises(webui.check.CorruptionError):
+                await asyncio.wait_for(task, 1)
+        else:
+            await asyncio.sleep(0)
+            assert not task.done()
+            backend.close.assert_not_awaited()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(scenario())
+    backend.start.assert_awaited_once_with()
+    backend.close.assert_awaited_once_with()
+    exited.assert_called_once_with()
 
 
 def test_close_waits_for_active_operation_and_rejects_new_work(backend: webui.Backend, operations: dict[str, Mock]) -> None:

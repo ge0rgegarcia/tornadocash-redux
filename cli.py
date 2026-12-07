@@ -11,10 +11,11 @@ from web3.types import TxParams, TxReceipt
 import argparse
 import os
 import qrcode
+import signal
 import threading
 import traceback
 
-from blockchain import rpc
+from blockchain import check, rpc
 from blockchain.sync import ChainReader, EventDeposit, EventWithdraw
 from core import batch_tx
 from core.pool import Tornado
@@ -47,6 +48,13 @@ def get_option() -> tuple[str, argparse.Namespace] | None:
         required=False,
         action='store_true',
         help="Sync events from all supported blockchain\n"
+    )
+    parser.add_argument(
+        '--db_fix',
+        required=False,
+        action='store_true',
+        help="Check every configured database and repair damaged history, one database at a time.\n"
+             "Close the WebUI and other synchronization processes before running this option.\n"
     )
     parser.add_argument(
         '--keep',
@@ -151,7 +159,7 @@ def get_option() -> tuple[str, argparse.Namespace] | None:
     enabled_args: list[str] = []
     for arg in vars(args):
         arg_val: any = getattr(args, arg)
-        if arg == 'sync_all' and arg_val is False:
+        if arg in ('sync_all', 'db_fix') and arg_val is False:
             continue
         elif arg_val is not None:
             if arg == 'keep' or arg == 'relayer_url':
@@ -168,7 +176,10 @@ def get_option() -> tuple[str, argparse.Namespace] | None:
 
 
 def handle_option(enabled_arg: str, args: argparse.Namespace) -> None:
-    if enabled_arg == 'sync':
+    if enabled_arg == 'db_fix':
+        if not fix_databases():
+            raise SystemExit(1)
+    elif enabled_arg == 'sync':
         try:
             chain : ChainID     = string_to_chain(args.sync[0].lower())
             symbol: Symbol      = Symbol(args.sync[1].lower())
@@ -191,14 +202,16 @@ def handle_option(enabled_arg: str, args: argparse.Namespace) -> None:
         elif unit not in meta.deployment[symbol]:
             log.error(tag, f'Unsupported unit: {unit.value} for symbol: {symbol.value} on chain: {chain_to_string(chain)}')
             return
-        sync_events(chain, symbol, unit, keep)
+        if not sync_events(chain, symbol, unit, keep):
+            raise SystemExit(1)
     elif enabled_arg == 'sync_all':
         try:
             keep: bool | None = False if args.keep is None else bool(args.keep)
         except ValueError as e:
             log.error(tag, f'Invalid arguments for --keep: {args.keep}, exception: {e}')
             return
-        sync_all_events(keep)
+        if not sync_all_events(keep):
+            raise SystemExit(1)
     elif enabled_arg == 'deposit':
         try:
             key   : Key         = Key(args.deposit[0])
@@ -361,44 +374,95 @@ def _sync_pools(pools: list[Tornado], keep: bool = False) -> bool:
         return False
 
 
-def sync_events(chain: ChainID, symbol: Symbol, unit: TornadoUnit, keep: bool) -> None:
+def sync_events(chain: ChainID, symbol: Symbol, unit: TornadoUnit, keep: bool) -> bool:
     tornado: Tornado = Tornado(chain, symbol, unit)
-    if not tornado.init(sync_only=True):
-        return
     try:
-        _sync_pools([tornado], keep)
+        if not tornado.init(sync_only=True):
+            return False
+        return _sync_pools([tornado], keep)
     except KeyboardInterrupt:
         log.warn(tag, 'Interrupted')
+        return False
     finally:
         tornado.un_init()
 
 
-def sync_all_events(keep: bool) -> None:
-    data_conns: dict[ChainID, rpc.Interface] = {}
-    instances : list[Tornado]                = []
+def sync_all_events(keep: bool) -> bool:
+    data_conns  : dict[ChainID, rpc.Interface] = {}
+    wallet_conns: dict[ChainID, rpc.Interface] = {}
+    instances   : list[Tornado]                = []
     try:
         for chain, metadata in helper_func.load_metadata().items():
             data_conn: rpc.Interface = rpc.Connection(chain, config.RPC_URLS_DATA[chain])
             data_conns[chain] = data_conn
             if not data_conn.start():
                 log.error(tag, f'Failed to connect to RPC for {chain_to_string(chain)}')
-                return
+                return False
+            wallet_conn: rpc.Interface = rpc.Connection(chain, config.RPC_URLS_WALLET[chain])
+            wallet_conns[chain] = wallet_conn
+            if not wallet_conn.start():
+                log.error(tag, f'Failed to connect to wallet RPC for {chain_to_string(chain)}')
+                return False
             reader: ChainReader = ChainReader(data_conn, expected_chain_id=chain.value)
             for symbol, units in metadata.deployment.items():
                 for unit in units:
-                    tornado: Tornado = Tornado(chain, symbol, unit, data_conn=data_conn, reader=reader)
+                    tornado: Tornado = Tornado(chain, symbol, unit, wallet_conn, data_conn=data_conn, reader=reader)
                     instances.append(tornado)
                     if not tornado.init(sync_only=True):
                         log.error(tag, f'Failed to initialize {chain_to_string(chain)}@{unit.value}{symbol.value.upper()}')
-                        return
-        _sync_pools(instances, keep)
+                        return False
+        return _sync_pools(instances, keep)
     except KeyboardInterrupt:
         log.warn(tag, 'Interrupted')
+        return False
     finally:
         for tornado in instances:
             tornado.un_init()
-        for data_conn in data_conns.values():
-            data_conn.stop()
+        for rpc_conn in (*data_conns.values(), *wallet_conns.values()):
+            rpc_conn.stop()
+
+
+def fix_databases() -> bool:
+    success: bool = True
+    stopping: threading.Event = threading.Event()
+    handlers: dict[int, object] = {}
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            handlers[sig] = signal.signal(sig, lambda *_: stopping.set())
+    log.info(tag, 'Checking all databases serially; close other WebUI and synchronization processes first')
+    try:
+        for chain, metadata in helper_func.load_metadata().items():
+            if stopping.is_set():
+                raise KeyboardInterrupt
+            data_conn: rpc.Interface = rpc.Connection(chain, config.RPC_URLS_DATA[chain])
+            wallet_conn: rpc.Interface = rpc.Connection(chain, config.RPC_URLS_WALLET[chain])
+            try:
+                if not data_conn.start() or not wallet_conn.start():
+                    log.error(tag, f'Could not start database verification RPCs for {chain_to_string(chain)}')
+                    success = False
+                    continue
+                for symbol, units in metadata.deployment.items():
+                    for unit in units:
+                        if stopping.is_set():
+                            raise KeyboardInterrupt
+                        try:
+                            verifier = check.DatabaseCheck(chain, symbol, unit, data_conn, wallet_conn)
+                            if not verifier.repair(cancel=stopping.is_set):
+                                success = False
+                        except (check.VerificationError, OSError, ValueError) as error:
+                            success = False
+                            log.error(tag, f'Database verification failed for {chain_to_string(chain)} '
+                                           f'{symbol.value} {unit.value}: {error}')
+            finally:
+                data_conn.stop()
+                wallet_conn.stop()
+    except KeyboardInterrupt:
+        log.warn(tag, 'Database repair interrupted; an unverified candidate will not replace its original')
+        return False
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+    return success and not stopping.is_set()
 
 
 def _save_deposit_note(tornado: Tornado, note: Note, index: int | None = None) -> str | None:
@@ -879,5 +943,7 @@ if __name__ == "__main__":
         log.init(config.LOG_DIR)
         log.set_level(log.Level.INFO)
         log.set_console_enable(True)
-        handle_option(option[0], option[1])
-        log.un_init()
+        try:
+            handle_option(option[0], option[1])
+        finally:
+            log.un_init()

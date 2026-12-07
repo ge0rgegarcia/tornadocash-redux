@@ -9,3 +9,4 @@ contracts/build/
 db/*.sqlite*
 db/LICENSE
 db/README.md
+db/.db_fix_backups/

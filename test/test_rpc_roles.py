@@ -42,6 +42,7 @@ class Provider:
 
 @pytest.fixture
 def providers(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    monkeypatch.setattr(pool.check, 'DatabaseCheck', Mock(return_value=SimpleNamespace(check=Mock(return_value=True))))
     metadata = SimpleNamespace(
         proxy_address=PROXY,
         deployment={symbol: {TornadoUnit.UNIT_1: (ACCOUNT, 1)} for symbol in (Symbol.ETH, Symbol.DAI)},
