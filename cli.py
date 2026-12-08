@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from datetime import datetime
 from eth_typing import ChecksumAddress
@@ -388,36 +389,91 @@ def sync_events(chain: ChainID, symbol: Symbol, unit: TornadoUnit, keep: bool) -
 
 
 def sync_all_events(keep: bool) -> bool:
+    metadata    : dict[ChainID, Metadata]      = helper_func.load_metadata()
     data_conns  : dict[ChainID, rpc.Interface] = {}
     wallet_conns: dict[ChainID, rpc.Interface] = {}
-    instances   : list[Tornado]                = []
+    instances   : dict[ChainID, list[Tornado]] = {chain: [] for chain in metadata}
+    stopping    : threading.Event             = threading.Event()
+    handlers    : dict[int, object]           = {}
+    started     : float                       = monotonic()
+    total       : int                         = sum(len(units) for meta in metadata.values() for units in meta.deployment.values())
+    log.info(tag, f'Checking {total} databases across {len(metadata)} chains in parallel before synchronization')
+
+    def initialize(chain: ChainID, meta: Metadata) -> bool:
+        label      : str           = helper_func.upper_first_char(chain_to_string(chain))
+        count      : int           = sum(len(units) for units in meta.deployment.values())
+        data_conn  : rpc.Interface = data_conns[chain]
+        wallet_conn: rpc.Interface = wallet_conns[chain]
+        if stopping.is_set():
+            return False
+        if not data_conn.start():
+            log.error(tag, f'Failed to connect to RPC for {label}')
+            stopping.set()
+            return False
+        if stopping.is_set():
+            return False
+        if not wallet_conn.start():
+            log.error(tag, f'Failed to connect to wallet RPC for {label}')
+            stopping.set()
+            return False
+        reader: ChainReader = ChainReader(data_conn, expected_chain_id=chain.value)
+        index : int         = 0
+        for symbol, units in meta.deployment.items():
+            for unit in units:
+                if stopping.is_set():
+                    return False
+                index += 1
+                log.info(tag, f'{label}: checking database {unit.value}{symbol.value.upper()} ({index}/{count})')
+                tornado: Tornado = Tornado(chain, symbol, unit, wallet_conn, data_conn=data_conn, reader=reader)
+                instances[chain].append(tornado)
+                if not tornado.init(sync_only=True):
+                    log.error(tag, f'Failed to initialize {label}@{unit.value}{symbol.value.upper()}')
+                    stopping.set()
+                    return False
+        log.info(tag, f'{label}: {count} databases ready')
+        return True
+
     try:
-        for chain, metadata in helper_func.load_metadata().items():
-            data_conn: rpc.Interface = rpc.Connection(chain, config.RPC_URLS_DATA[chain])
-            data_conns[chain] = data_conn
-            if not data_conn.start():
-                log.error(tag, f'Failed to connect to RPC for {chain_to_string(chain)}')
+        for chain in metadata:
+            data_conns[chain] = rpc.Connection(chain, config.RPC_URLS_DATA[chain])
+            wallet_conns[chain] = rpc.Connection(chain, config.RPC_URLS_WALLET[chain])
+        if metadata:
+            if threading.current_thread() is threading.main_thread():
+                for sig in (signal.SIGINT, signal.SIGTERM):
+                    handlers[sig] = signal.signal(sig, lambda *_: stopping.set())
+            try:
+                with ThreadPoolExecutor(max_workers=len(metadata), thread_name_prefix='DatabaseCheck') as workers:
+                    try:
+                        pending: set[Future[bool]] = {workers.submit(initialize, chain, meta) for chain, meta in metadata.items()}
+                        ready  : int               = 0
+                        while pending:
+                            done, pending = wait(pending, timeout=5, return_when=FIRST_COMPLETED)
+                            for future in done:
+                                if future.result():
+                                    ready += 1
+                                else:
+                                    stopping.set()
+                            if not done:
+                                status: str = 'Stopping database checks' if stopping.is_set() else 'Database checks in progress'
+                                log.info(tag, f'{status}: {ready}/{len(metadata)} chains ready ({monotonic() - started:.1f}s)')
+                    except BaseException:
+                        stopping.set()
+                        raise
+            finally:
+                for sig, handler in handlers.items():
+                    signal.signal(sig, handler)
+            if stopping.is_set():
+                log.warn(tag, 'Database initialization stopped; synchronization was not started')
                 return False
-            wallet_conn: rpc.Interface = rpc.Connection(chain, config.RPC_URLS_WALLET[chain])
-            wallet_conns[chain] = wallet_conn
-            if not wallet_conn.start():
-                log.error(tag, f'Failed to connect to wallet RPC for {chain_to_string(chain)}')
-                return False
-            reader: ChainReader = ChainReader(data_conn, expected_chain_id=chain.value)
-            for symbol, units in metadata.deployment.items():
-                for unit in units:
-                    tornado: Tornado = Tornado(chain, symbol, unit, wallet_conn, data_conn=data_conn, reader=reader)
-                    instances.append(tornado)
-                    if not tornado.init(sync_only=True):
-                        log.error(tag, f'Failed to initialize {chain_to_string(chain)}@{unit.value}{symbol.value.upper()}')
-                        return False
-        return _sync_pools(instances, keep)
+        log.info(tag, f'Database checks completed in {monotonic() - started:.1f}s; starting synchronization')
+        return _sync_pools([tornado for pools in instances.values() for tornado in pools], keep)
     except KeyboardInterrupt:
         log.warn(tag, 'Interrupted')
         return False
     finally:
-        for tornado in instances:
-            tornado.un_init()
+        for pools in instances.values():
+            for tornado in pools:
+                tornado.un_init()
         for rpc_conn in (*data_conns.values(), *wallet_conns.values()):
             rpc_conn.stop()
 

@@ -356,7 +356,11 @@ def test_sync_all_pools_are_started_with_shared_sources(environment: SimpleNames
         ChainID.BSC: SimpleNamespace(deployment={Symbol.BNB: {TornadoUnit.UNIT_1: None}}),
     })
     cli.sync_all_events(keep=False)
-    eth, dai, bnb = environment.instances
+    eth = next(instance for instance in environment.instances
+               if instance.chain == ChainID.ETHEREUM and instance.symbol == Symbol.ETH)
+    dai = next(instance for instance in environment.instances
+               if instance.chain == ChainID.ETHEREUM and instance.symbol == Symbol.DAI)
+    bnb = next(instance for instance in environment.instances if instance.chain == ChainID.BSC)
     assert eth.reader is dai.reader and eth.reader is not bnb.reader
     assert eth.start_gate is dai.start_gate is bnb.start_gate
     assert [action for action, _, _ in environment.sync_steps] == ['start'] * 3 + ['wait'] * 3
