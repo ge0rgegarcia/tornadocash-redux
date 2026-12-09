@@ -32,7 +32,7 @@
     }
   </script>
   <link rel="stylesheet" href="style.css?v=deposit-balance">
-  <script src="app.js?v=single-withdraw" type="module"></script>
+  <script src="app.js?v=wallet-batch-withdraw" type="module"></script>
 </head>
 <body>
   <header class="container header">
@@ -98,15 +98,15 @@
               <p id="withdraw-privacy-warning" class="privacy-warning" hidden>Batch withdrawals can link your notes and compromise your privacy.</p>
               <label for="recipient">Recipient address</label>
               <input id="recipient" placeholder="0x…" required autocomplete="off" spellcheck="false">
-              <div class="withdraw-mode">
+              <div id="withdraw-mode" class="withdraw-mode">
                 <label><input type="radio" name="mode" value="wallet" checked> Wallet</label>
                 <label><input type="radio" name="mode" value="relayer"> Relayer</label>
               </div>
               <div id="relayer-field" hidden>
                 <label for="relayer">Relayer URL</label>
-                <input id="relayer" type="url" placeholder="https://…" spellcheck="false">
+                <input id="relayer" type="url" placeholder="https://…" spellcheck="false" disabled>
                 <p id="relayer-fee" class="muted"></p>
-                <label class="backup-check"><input id="accept-fee" type="checkbox"> I accept the service fee and network gas.</label>
+                <label class="backup-check"><input id="accept-fee" type="checkbox" disabled> I accept the service fee and network gas.</label>
               </div>
               <button id="check-note" class="outline full" type="button">Check note</button>
               <p id="note-status" class="muted" aria-live="polite"></p>

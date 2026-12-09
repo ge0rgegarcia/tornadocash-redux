@@ -10,9 +10,8 @@ let selected = '', poolList = '', account = '', walletChain = '', busy = false, 
 let lastLogId = 0, firstLogs = true;
 let provider, walletChainRevision = 0;
 const providers = new WeakSet();
-let depositGroups = [], withdrawalResults = [], progressPrefix = '';
+let depositGroups = [], withdrawalResults = [];
 let balanceView;
-const relayerJobs = new Map();
 const walletBatches = new Map();
 const singleWithdrawals = new Map();
 const withdrawalTexts = { single: '', batch: [''] };
@@ -45,7 +44,6 @@ function element(tag, text, className) {
 }
 
 function message(text, error = false) {
-    if (text && progressPrefix) text = `${progressPrefix} · ${text}`;
     $('message').textContent = text;
     $('message').dataset.error = error;
     let target = $('message');
@@ -317,6 +315,22 @@ function renderDepositGroups() {
     updateDepositBalance();
 }
 
+function renderWithdrawalMethod() {
+    const batch = isBatch('withdraw');
+    const wallet = document.querySelector('input[name=mode][value=wallet]');
+    const relayer = document.querySelector('input[name=mode][value=relayer]');
+    $('withdraw-mode').hidden = batch;
+    relayer.disabled = batch;
+    if (batch) wallet.checked = true;
+    const relayed = !batch && relayer.checked;
+    $('relayer-field').hidden = !relayed;
+    $('relayer').required = relayed;
+    $('relayer').disabled = !relayed;
+    $('accept-fee').required = relayed;
+    $('accept-fee').disabled = !relayed;
+    if (!relayed) $('accept-fee').checked = false;
+}
+
 function renderWithdrawalCount() {
     const batch = isBatch('withdraw');
     const notes = withdrawalNotes();
@@ -334,14 +348,11 @@ function renderWithdrawalCount() {
     if (!error) {
         for (const { instance } of results) if (instance) totals.set(instance.symbol, (totals.get(instance.symbol) || 0) + Number(instance.unit));
     }
-    const relayer = document.querySelector('input[name=mode]:checked').value === 'relayer';
-    const transactions = !relayer ? '1 wallet transaction'
-        : count === 1 ? '1 relayer transaction' : `${count} separate relayer transactions`;
     $('withdraw-summary').hidden = !batch;
     $('withdraw-total').textContent = error || formatTotals(totals);
     $('withdraw-total').dataset.error = !!error;
     $('withdraw-count').hidden = !batch;
-    $('withdraw-count').textContent = `${plural(count, 'note')} · ${transactions}`;
+    $('withdraw-count').textContent = `${plural(count, 'note')} · 1 wallet transaction`;
     $('check-note').textContent = batch && count !== 1 ? 'Check notes' : 'Check note';
     $('confirm-withdraw').textContent = batch ? `Withdraw ${plural(count, 'note')}` : 'Withdraw';
     if (!$('withdraw-panel').hidden && batch) renderStatistics();
@@ -607,7 +618,7 @@ async function run(action) {
     updateControls();
     try { await action(); }
     catch (error) { message(error.message || String(error), !(error instanceof TransactionWaitCancelled)); }
-    finally { busy = false; progressPrefix = ''; updateControls(); }
+    finally { busy = false; updateControls(); }
 }
 
 async function walletRequest(walletProvider, method, params, failure) {
@@ -814,6 +825,7 @@ for (const name of ['deposit', 'withdraw']) for (const mode of ['single', 'batch
             updateDepositBalance();
         }
     } else {
+        renderWithdrawalMethod();
         renderWithdrawalInputs(mode === 'batch' ? withdrawalTexts.batch : [withdrawalTexts.single]);
         $('note-status').textContent = '';
         clearWithdrawalResults();
@@ -971,10 +983,7 @@ async function submitDeposit() {
 }
 $('submit-deposit').onclick = () => run(submitDeposit);
 for (const radio of document.querySelectorAll('input[name=mode]')) radio.onchange = () => {
-    const relayer = radio.value === 'relayer' && radio.checked;
-    $('relayer-field').hidden = !relayer;
-    $('relayer').required = relayer;
-    $('accept-fee').required = relayer;
+    renderWithdrawalMethod();
     $('accept-fee').checked = false;
     clearWithdrawalResults();
     renderWithdrawalCount();
@@ -1075,11 +1084,8 @@ async function withdrawBatch() {
     const instances = batchInstances(notes);
     $('note-status').textContent = '';
     const recipient = $('recipient').value.trim();
-    const relayed = document.querySelector('input[name=mode]:checked').value === 'relayer';
-    const relayer = $('relayer').value.trim();
-    if (relayed && !/^https?:\/\//i.test(relayer)) throw new Error('Enter an HTTP or HTTPS relayer URL.');
     const key = JSON.stringify([notes, recipient.toLowerCase(), instances[0].chain_id]);
-    const previous = relayed ? null : walletBatches.get(key);
+    const previous = walletBatches.get(key);
     if (previous?.[0].hash && previous[0].status !== 'reverted') {
         withdrawalResults = previous;
         renderWithdrawalResults();
@@ -1094,67 +1100,29 @@ async function withdrawBatch() {
         } finally { renderWithdrawalResults(); }
         return;
     }
-    withdrawalResults = notes.map((note, index) => {
-        const job = relayed && relayerJobs.get(note);
-        if (job && (job.recipient.toLowerCase() !== recipient.toLowerCase() || job.relayer !== relayer || job.instance.chain_id !== instances[index].chain_id)) {
-            throw new Error(`Note ${index + 1} already has a relayer job with different withdrawal details${job.hash ? `: ${job.hash}` : '.'}`);
-        }
-        if (job) job.error = '';
-        return job || { note, instance: instances[index], recipient, relayer, status: 'queued', hash: '', error: '' };
-    });
+    withdrawalResults = notes.map((note, index) => ({
+        note, instance: instances[index], recipient, status: 'queued', hash: '', error: '',
+    }));
     renderWithdrawalResults();
-    if (!relayed) {
-        const address = await wallet(instances[0]);
-        withdrawalResults.forEach((item) => { item.status = 'preparing'; });
-        renderWithdrawalResults();
-        try {
-            const tx = await rpc('withdraw_batch', { notes, account: address, recipient });
-            await sendTransaction(tx, instances[0], (hash) => {
-                withdrawalResults.forEach((item) => { item.hash = hash; item.status = 'submitted'; });
-                walletBatches.set(key, withdrawalResults);
-                renderWithdrawalResults();
-            });
-            withdrawalResults.forEach((item) => { item.status = 'confirmed'; });
-        } catch (error) {
-            if (error instanceof TransactionWaitCancelled) throw error;
-            withdrawalResults.forEach((item) => {
-                item.error = error.message;
-                item.status = error.message.startsWith('Transaction reverted:') ? 'reverted' : item.hash ? 'submitted' : 'failed';
-            });
-            throw error;
-        } finally { renderWithdrawalResults(); }
-        return;
-    }
-    for (const [index, item] of withdrawalResults.entries()) {
-        if (item.status === 'confirmed') continue;
-        progressPrefix = `Withdrawal ${index + 1}/${notes.length}`;
-        item.error = '';
-        try {
-            if (!item.hash || item.status === 'reverted') {
-                item.hash = '';
-                item.status = 'preparing';
-                renderWithdrawalResults();
-                message('Preparing withdrawal for the relayer…');
-                const result = await rpc('relay_withdraw', { note: item.note, recipient, relayer });
-                item.hash = result.hash;
-                relayerJobs.set(item.note, item);
-            }
-            item.status = 'submitted';
+    const address = await wallet(instances[0]);
+    withdrawalResults.forEach((item) => { item.status = 'preparing'; });
+    renderWithdrawalResults();
+    try {
+        const tx = await rpc('withdraw_batch', { notes, account: address, recipient });
+        await sendTransaction(tx, instances[0], (hash) => {
+            withdrawalResults.forEach((item) => { item.hash = hash; item.status = 'submitted'; });
+            walletBatches.set(key, withdrawalResults);
             renderWithdrawalResults();
-            await waitReceipt(item.instance, item.hash);
-            item.status = 'confirmed';
-        } catch (error) {
-            if (error instanceof TransactionWaitCancelled) throw error;
-            item.error = error.message || String(error);
-            item.status = item.error.startsWith('Transaction reverted:') ? 'reverted' : item.hash ? 'submitted' : 'failed';
-        }
-        renderWithdrawalResults();
-        if (socket?.readyState !== WebSocket.OPEN) break;
-    }
-    progressPrefix = '';
-    const remaining = withdrawalResults.filter((item) => item.status !== 'confirmed').length;
-    message(remaining ? `${notes.length - remaining}/${plural(notes.length, 'withdrawal')} confirmed. ${remaining} remaining; retry to continue.`
-        : notes.length === 1 ? '1 withdrawal confirmed.' : `${notes.length} withdrawals confirmed in separate transactions.`, !!remaining);
+        });
+        withdrawalResults.forEach((item) => { item.status = 'confirmed'; });
+    } catch (error) {
+        if (error instanceof TransactionWaitCancelled) throw error;
+        withdrawalResults.forEach((item) => {
+            item.error = error.message;
+            item.status = error.message.startsWith('Transaction reverted:') ? 'reverted' : item.hash ? 'submitted' : 'failed';
+        });
+        throw error;
+    } finally { renderWithdrawalResults(); }
 }
 
 function walletChains() {
@@ -1176,6 +1144,7 @@ function bindWallet(next) {
     refreshWalletChain(next).catch(() => {});
 }
 window.addEventListener('ethereum#initialized', () => { if (!provider) bindWallet(window.ethereum); });
+renderWithdrawalMethod();
 bindWallet(window.ethereum);
 updateControls();
 connect();
