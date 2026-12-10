@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from hexbytes import HexBytes
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 import pytest
@@ -150,6 +151,39 @@ def test_initialization_requires_both_external_providers(providers, stopped_role
     tornado.un_init()
     data_conn.stop.assert_not_called()
     wallet_conn.stop.assert_not_called()
+
+
+@pytest.mark.parametrize('failure', ['integrity', 'register', 'shutdown'])
+def test_pool_failure_releases_sqlite_worker_and_wal_files(providers, monkeypatch, tmp_path, failure) -> None:
+    path = tmp_path / 'pool.sqlite'
+    unit = TornadoUnit.UNIT_1
+    monkeypatch.setitem(config.DATABASE_PATHS[CHAIN][Symbol.ETH], unit, str(path))
+    tornado = pool.Tornado(CHAIN, Symbol.ETH, unit)
+    tornado.db = pool.database.SQLite()
+
+    def fail(*args, **kwargs):
+        assert Path(f'{path}-wal').exists()
+        assert Path(f'{path}-shm').exists()
+        raise RuntimeError('simulated failure')
+
+    try:
+        if failure == 'shutdown':
+            assert tornado.init(sync_only=True)
+            monkeypatch.setattr(tornado.poller, 'remove_all_handlers', fail)
+            with pytest.raises(RuntimeError, match='simulated failure'):
+                tornado.un_init()
+        else:
+            target, method = ((tornado.db, 'check_integrity') if failure == 'integrity'
+                              else (tornado.poller, 'add_handler'))
+            monkeypatch.setattr(target, method, fail)
+            with pytest.raises(RuntimeError, match='simulated failure'):
+                tornado.init(sync_only=True)
+        assert tornado.db.taskq.worker is None
+        assert path.is_file()
+        assert not Path(f'{path}-wal').exists()
+        assert not Path(f'{path}-shm').exists()
+    finally:
+        tornado.un_init()
 
 
 def test_contract_queries_and_unsigned_builds_use_wallet_provider(providers, monkeypatch) -> None:

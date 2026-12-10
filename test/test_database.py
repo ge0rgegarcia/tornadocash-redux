@@ -1,13 +1,94 @@
+from contextlib import closing
 from hexbytes import HexBytes
 from pathlib import Path
+from unittest.mock import Mock
 import pytest
 import sqlite3
+import subprocess
+import sys
 
-from blockchain.database import indexed, SQLite
+from blockchain.database import SQLite, indexed, read_connection
 from blockchain.sync import EventDeposit, EventWithdraw
 from util.executor import Job
 from util.mytype import ChainID, Symbol, TornadoUnit
 import config
+
+
+def test_inspection_failure_checkpoints_committed_wal_after_process_exit(tmp_path: Path) -> None:
+    path = tmp_path / 'interrupted.sqlite'
+    with closing(sqlite3.connect(path)) as writer:
+        assert writer.execute('PRAGMA journal_mode=WAL').fetchone() == ('wal',)
+        writer.execute('CREATE TABLE records(value INTEGER)')
+    # Leave a committed row in WAL without running SQLite's last-close cleanup.
+    subprocess.run([sys.executable, '-c', """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute('INSERT INTO records VALUES (42)')
+db.commit()
+os._exit(0)
+""", str(path)], check=True)
+    wal = Path(str(path) + '-wal')
+    shm = Path(str(path) + '-shm')
+    assert wal.stat().st_size > 32
+    with pytest.raises(KeyboardInterrupt):
+        with read_connection(path) as reader:
+            reader.execute('BEGIN')
+            assert reader.execute('SELECT value FROM records').fetchall() == [(42,)]
+            with pytest.raises(sqlite3.OperationalError):
+                reader.execute('DELETE FROM records')
+            raise KeyboardInterrupt
+    assert not wal.exists() and not shm.exists()
+    with read_connection(path) as reader:
+        assert reader.execute('PRAGMA journal_mode').fetchone() == ('wal',)
+        assert reader.execute('SELECT value FROM records').fetchall() == [(42,)]
+
+
+def test_inspection_close_respects_active_writer(tmp_path: Path) -> None:
+    path = tmp_path / 'shared.sqlite'
+    wal = Path(str(path) + '-wal')
+    shm = Path(str(path) + '-shm')
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute('PRAGMA journal_mode=WAL')
+        writer.execute('CREATE TABLE records(value INTEGER)')
+        writer.execute('INSERT INTO records VALUES (1)')
+        writer.commit()
+        with read_connection(path) as reader:
+            reader.execute('BEGIN')
+            assert reader.execute('SELECT value FROM records').fetchall() == [(1,)]
+            writer.execute('INSERT INTO records VALUES (2)')
+            writer.commit()
+            assert reader.execute('SELECT value FROM records').fetchall() == [(1,)]
+        assert wal.exists() and shm.exists()
+        writer.execute('INSERT INTO records VALUES (3)')
+        writer.commit()
+    assert not wal.exists() and not shm.exists()
+    with read_connection(path) as reader:
+        assert reader.execute('SELECT SUM(value) FROM records').fetchone() == (6,)
+
+
+def test_inspection_falls_back_to_readonly_and_never_creates_a_file(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / 'read only #1.sqlite'
+    with pytest.raises(sqlite3.OperationalError):
+        with read_connection(path):
+            pytest.fail('Missing database was created')
+    assert not list(tmp_path.iterdir())
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute('CREATE TABLE records(value INTEGER)')
+    connect = sqlite3.connect
+    modes = []
+
+    def readonly(database, **kwargs):
+        modes.append(database.split('?mode=')[-1])
+        if modes[-1] == 'rw':
+            raise sqlite3.OperationalError('permission denied')
+        return connect(database, **kwargs)
+
+    monkeypatch.setattr(sqlite3, 'connect', readonly)
+    with read_connection(path) as reader:
+        assert reader.execute('SELECT COUNT(*) FROM records').fetchone() == (0,)
+        with pytest.raises(sqlite3.OperationalError):
+            reader.execute('INSERT INTO records VALUES (1)')
+    assert modes == ['rw', 'ro']
 
 
 def test_event_counts_use_persisted_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -131,9 +212,20 @@ def test_integrity_rejects_inconsistent_history(opened_database, statement: str,
     assert not db.add_synchronized(checkpoint + 2, [], [])
 
 
+def test_close_releases_connection_even_if_cursor_close_fails(opened_database) -> None:
+    db, path, checkpoint = opened_database
+    assert db.add_synchronized(checkpoint + 1, [deposit(0, checkpoint + 1)], [])
+    connection = db.connection = Mock(wraps=db.connection)
+    db.cursor = Mock(close=Mock(side_effect=sqlite3.ProgrammingError('cursor close failed')))
+    db.close()
+    assert not db.opened and db.taskq.worker is None
+    assert not Path(str(path) + '-wal').exists() and not Path(str(path) + '-shm').exists()
+    connection.close.assert_called_once_with()
+
+
 def test_duplicate_history_cannot_open_and_leaks_no_worker(tmp_path: Path) -> None:
     path: Path = tmp_path / 'duplicate.sqlite'
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute('CREATE TABLE t_event_deposit(timestamp INTEGER, blk_num INTEGER, tx_hash TEXT, commitment TEXT, leaf_index INTEGER)')
         connection.executemany('INSERT INTO t_event_deposit VALUES (?, ?, ?, ?, ?)', [(1, 1, 'a', 'a', 0), (2, 2, 'b', 'b', 0)])
     db: SQLite = SQLite()
@@ -141,6 +233,11 @@ def test_duplicate_history_cannot_open_and_leaks_no_worker(tmp_path: Path) -> No
     assert not db.opened
     assert db.connection is None
     assert db.taskq.worker is None
+    assert not Path(str(path) + '-wal').exists()
+    assert not Path(str(path) + '-shm').exists()
+    with read_connection(path) as reader:
+        assert reader.execute('SELECT COUNT(*) FROM t_event_deposit').fetchone() == (2,)
+        assert reader.execute("SELECT name FROM sqlite_schema WHERE type='table'").fetchall() == [('t_event_deposit',)]
 
 
 def test_sync_rejects_a_refused_write_without_advancing_cursor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

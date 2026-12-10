@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections.abc import Callable, Mapping
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from eth_typing import ChecksumAddress
 from hexbytes import HexBytes
@@ -77,7 +77,7 @@ class DatabaseCheck:
 
     def read(self, path: Path | None = None, *, full: bool = False) -> CheckResult:
         path = self.path if path is None else path
-        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        with database.read_connection(path) as db:
             db.execute('BEGIN')
             full = full or not database.indexed(db)
             if full and db.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
@@ -240,7 +240,7 @@ class DatabaseCheck:
             log.warn(self.tag, 'This error has no monotonic missing-deposit boundary; '
                               f'replay must start at deployment block {self.deployment}')
             return self.deployment
-        with closing(sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True)) as db:
+        with database.read_connection(self.path) as db:
             rows = db.execute('SELECT blk_num, leaf_index FROM t_event_deposit ORDER BY blk_num, leaf_index').fetchall()
         self.check_cancelled()
         indices = [row[1] for row in rows]
@@ -274,7 +274,7 @@ class DatabaseCheck:
         step: int = config.BLOCKCHAIN_LOG_EVENT_POLL_BLOCKS_PER_REQUEST[self.chain]
         if type(step) is not int or step <= 0:
             raise VerificationError('The repair block range must be a positive integer')
-        with closing(sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True)) as db:
+        with database.read_connection(self.path) as db:
             db.execute('BEGIN')
             deposits = db.execute('SELECT blk_num, leaf_index FROM t_event_deposit '
                                   'ORDER BY blk_num, leaf_index').fetchall()
@@ -359,13 +359,13 @@ class DatabaseCheck:
 
     def repair(self, *, cancel: Callable[[], bool] | None = None) -> bool:
         self.cancel = cancel
-        source_guard: sqlite3.Connection | None = None
+        resources = ExitStack()
         try:
             self.check_cancelled()
             if not self.path.exists():
                 log.info(self.tag, 'Database does not exist; skipped')
                 return True
-            source_guard = sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True, isolation_level=None)
+            source_guard = resources.enter_context(database.read_connection(self.path))
             source_version = source_guard.execute('PRAGMA data_version').fetchone()[0]
             source_identity = self.path.stat()
             result = self.inspect(balances=True)
@@ -391,7 +391,7 @@ class DatabaseCheck:
             target_hash = header['hash']
             action = 'correcting saved counters without replay' if counters_only else f'replay begins at block {start}'
             log.info(self.tag, f'Repair target: saved block {result.block}, {result.next_index} deposits; {action}')
-            with closing(sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True, isolation_level=None)) as observer:
+            with database.read_connection(self.path) as observer:
                 version = observer.execute('PRAGMA data_version').fetchone()[0]
                 with tempfile.TemporaryDirectory(prefix='redux-db-fix-') as directory:
                     candidate = Path(directory) / self.path.name
@@ -453,8 +453,7 @@ class DatabaseCheck:
             log.error(self.tag, f'Database repair failed; original history was not replaced: {error}')
             return False
         finally:
-            if source_guard is not None:
-                source_guard.close()
+            resources.close()
             self.cancel = None
 
     def apply(self, candidate: Path, observer: sqlite3.Connection, version: int,

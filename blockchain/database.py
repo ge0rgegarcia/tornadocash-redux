@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from enum import Enum
 from hexbytes import HexBytes
+from pathlib import Path
 from typing import Any
 import os
 import sqlite3
@@ -37,6 +40,19 @@ INDEX_STRUCTURE: dict[str, tuple[str, str, bool, str]] = {
     'idx_deposit_block'     : ('t_event_deposit', 'blk_num', False, 'BINARY'),
     'idx_withdraw_block'    : ('t_event_withdraw', 'blk_num', False, 'BINARY'),
 }
+
+
+@contextmanager
+def read_connection(path: Path) -> Iterator[sqlite3.Connection]:
+    """Read an existing database while allowing SQLite to clean up WAL on last close."""
+    uri = path.resolve().as_uri()
+    try:
+        connection = sqlite3.connect(uri + '?mode=rw', uri=True, isolation_level=None)
+    except sqlite3.OperationalError:
+        connection = sqlite3.connect(uri + '?mode=ro', uri=True, isolation_level=None)
+    with closing(connection):
+        connection.execute('PRAGMA query_only=ON')
+        yield connection
 
 
 def indexed(connection: sqlite3.Connection) -> bool:
@@ -171,6 +187,7 @@ class SQLite(Interface):
                     self.connection.execute('PRAGMA synchronous=FULL;')
                     self.connection.execute('PRAGMA journal_mode=WAL;')
                     self.connection.execute('PRAGMA temp_store=MEMORY;')
+                    self.connection.execute('BEGIN IMMEDIATE;')
                     for table_name, table_structure in TABLE_STRUCTURE.items():
                         sql: str = f'CREATE TABLE IF NOT EXISTS {table_name} ('
                         for column, type_ in zip(table_structure['columns'], table_structure['types']):
@@ -187,34 +204,37 @@ class SQLite(Interface):
                     self.checked = False
                 except Exception as e_:
                     log.error(self.TAG, f'Open database exception, error: {e_}')
-                    if self.connection is not None:
-                        self.connection.rollback()
-                        self.connection.close()
-                    self.connection = None
-                    self.cursor = None
-                    self.opened = False
+                    self._close_connection()
             if not self.taskq.run_sync(Job('open', _)) or not self.opened:
                 self.taskq.stop()
 
             return self.opened
+
+    def _close_connection(self) -> None:
+        try:
+            try:
+                if self.cursor is not None:
+                    self.cursor.close()
+            finally:
+                if self.connection is not None:
+                    self.connection.close()
+        except sqlite3.Error as error:
+            log.error(self.TAG, f'Close database exception, error: {error}')
+        finally:
+            self.cursor     = None
+            self.connection = None
+            self.opened     = False
+            self.checked    = False
 
     def close(self) -> None:
         with self.mutex:
             if not self.opened:
                 log.warn(self.TAG, f'Already closed')
                 return
-            def _() -> None:
-                try:
-                    self.cursor.close()
-                    self.connection.close()
-                except Exception as e:
-                    log.error(self.TAG, f'Close database exception, error: {e}')
-                self.opened     = False
-                self.checked    = False
-                self.cursor     = None
-                self.connection = None
-            self.taskq.run_sync(Job('close', _))
-            self.taskq.stop()
+            try:
+                self.taskq.run_sync(Job('close', self._close_connection))
+            finally:
+                self.taskq.stop()
 
     def check_integrity(self, *, full: bool = True) -> bool:
         valid: bool = False

@@ -142,19 +142,19 @@ class Tornado(PoolPoller.Handler):
         if not self.db.open(self.chain, self.symbol, self.unit):
             log.error(self.tag, f'Opening database failed for {self.chain}_{self.unit}{self.symbol}')
             return False
-        # Check integrity
-        if not self.db.check_integrity(full=False):
-            log.error(self.tag, 'init() failed to check database integrity')
-            self.db.close()
-            return False
-        # Rebuild merkle tree
-        self.sync_only = True
-        if not sync_only and not self._init_tree():
-            self.db.close()
-            return False
-        # Add handlers
-        self.poller.add_handler(self)
-        self.initialized = True
+        try:
+            if not self.db.check_integrity(full=False):
+                self.initialization_error = 'Local database integrity check failed.'
+                log.error(self.tag, self.initialization_error)
+                return False
+            self.sync_only = True
+            if not sync_only and not self._init_tree():
+                return False
+            self.poller.add_handler(self)
+            self.initialized = True
+        finally:
+            if not self.initialized:
+                self.db.close()
         log.debug(self.tag, f'init()')
         return True
 
@@ -184,15 +184,19 @@ class Tornado(PoolPoller.Handler):
 
     def un_init(self) -> None:
         log.debug(self.tag, 'un_init() shutting down')
-        if self.initialized:
-            self.initialized = False
-            if self.poller.is_started():
-                self.poller.stop()
-            self.poller.remove_all_handlers()
-            self.db.close()
-        self._stop_connections()
-        self.tree = None
-        self.sync_only = False
+        try:
+            if self.initialized:
+                self.initialized = False
+                try:
+                    if self.poller.is_started():
+                        self.poller.stop()
+                    self.poller.remove_all_handlers()
+                finally:
+                    self.db.close()
+        finally:
+            self._stop_connections()
+            self.tree = None
+            self.sync_only = False
         log.debug(self.tag, 'un_init() done')
 
     def is_initialized(self) -> bool:
