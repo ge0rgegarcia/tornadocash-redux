@@ -196,7 +196,7 @@ def test_unverified_receipt_does_not_establish_commitment_corruption_or_replace_
     assert not env.checker.repair()
     assert contents(env.path) == before
     messages = [call.args[1] for call in env.errors.call_args_list]
-    assert any('verification failed' in message for message in messages)
+    assert any('RPC verification unavailable' in message for message in messages)
     assert not any('Database corruption detected' in message for message in messages)
 
 
@@ -226,8 +226,81 @@ def test_missing_chain_evidence_blocks_initialization_without_claiming_corruptio
 
     assert not env.checker.check()
     messages = [call.args[1] for call in env.errors.call_args_list]
-    assert any('verification failed' in message for message in messages)
+    assert any('RPC verification unavailable' in message for message in messages)
     assert not any('Database corruption detected' in message for message in messages)
+    assert not Path(f'{env.path}-wal').exists()
+    assert not Path(f'{env.path}-shm').exists()
+    assert not env.checker.repair()
+    assert not Path(f'{env.path}-wal').exists()
+    assert not Path(f'{env.path}-shm').exists()
+
+
+@pytest.mark.parametrize('first', [None, rpc.Error(rpc.ErrorCode.TX_HASH_NOT_FOUND, ())])
+def test_retry_reads_only_the_missing_receipt(environment, monkeypatch, first) -> None:
+    env = environment
+    env.write(env.deposits, [env.withdrawal])
+    tx_hash = env.deposits[-1].tx_hash
+    receipt = env.data.transaction_receipt.side_effect(tx_hash)
+    env.data.transaction_receipt.side_effect = [first, receipt]
+    wait = Mock()
+    monkeypatch.setattr(check, 'sleep', wait)
+
+    assert env.checker.check()
+    assert env.checker.error is None and not env.checker.damaged
+    assert [call.args for call in env.data.transaction_receipt.call_args_list] == [(tx_hash,), (tx_hash,)]
+    assert env.count_calls == [10]
+    wait.assert_called_once_with(0.5)
+
+
+@pytest.mark.parametrize(('code', 'attempts'), [
+    (rpc.ErrorCode.GATEWAY_TIMEOUT, 2), (rpc.ErrorCode.RPC_AUTH_FAILED, 1),
+    (rpc.ErrorCode.UNKNOWN, 1),
+])
+def test_unavailable_historical_read_reports_role_and_block_without_repair(environment, monkeypatch, code, attempts) -> None:
+    env = environment
+    env.write(env.deposits, [env.withdrawal])
+    before = contents(env.path)
+    wait = Mock()
+    monkeypatch.setattr(check, 'sleep', wait)
+    read = Mock(return_value=rpc.Error(code, (), 'http://example.invalid/secret-token'))
+    monkeypatch.setattr(check.rpc, 'contract_call', read)
+
+    assert not env.checker.check()
+    assert not env.checker.damaged
+    assert env.checker.error == f'RPC verification unavailable: WALLET RPC eth_call nextIndex at block 10: {code.value}'
+    assert contents(env.path) == before
+    assert env.data.transaction_receipt.call_count == 1
+    assert [call.kwargs['block_identifier'] for call in read.call_args_list] == [10] * attempts
+    assert wait.call_count == attempts - 1
+    read.return_value = len(env.deposits)
+    assert env.checker.check() and env.checker.error is None
+
+
+def test_local_damage_stays_confirmed_when_rpc_verification_is_unavailable(environment) -> None:
+    env = environment
+    env.write(env.deposits[1:])
+    env.data.remote_chain_id.return_value = rpc.Error(rpc.ErrorCode.RPC_AUTH_FAILED, ())
+
+    assert not env.checker.check()
+    assert env.checker.damaged
+    assert env.checker.error.startswith('Database corruption detected: deposit leaf indices are not unique and continuous')
+    assert '--db_fix' in env.checker.error
+    assert 'DATA RPC eth_chainId' in env.checker.error
+
+
+@pytest.mark.parametrize('field', ['transactionHash', 'blockNumber', 'removed'])
+def test_inconsistent_receipt_cannot_establish_database_damage(environment, field) -> None:
+    env = environment
+    env.write(env.deposits)
+    receipt = env.data.transaction_receipt.side_effect(env.deposits[-1].tx_hash)
+    receipt['logs'][0][field] = {'transactionHash': HexBytes('ff' * 32), 'blockNumber': 999, 'removed': True}[field]
+    env.data.transaction_receipt.side_effect = None
+    env.data.transaction_receipt.return_value = receipt
+
+    assert not env.checker.check()
+    assert not env.checker.damaged
+    assert env.checker.error.startswith('RPC verification unavailable: DATA RPC eth_getTransactionReceipt')
+    assert '--db_fix' not in env.checker.error
 
 
 def test_binary_search_queries_fixed_midpoint_heights_and_finds_first_missing_block(environment) -> None:

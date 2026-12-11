@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from eth_typing import ChecksumAddress
 from hexbytes import HexBytes
 from pathlib import Path
+from time import sleep
+from typing import Any
 from web3.contract import Contract
 import os
 import sqlite3
@@ -66,14 +68,33 @@ class DatabaseCheck:
         self.path       : Path          = Path(config.DATABASE_PATHS[chain][symbol][unit]).resolve()
         self.tag        : str           = f'Database@{chain_to_string(chain)}-{symbol.value}-{unit.value}'
         self.damaged    : bool          = False
+        self.error      : str | None    = None
         self.cancel     : Callable[[], bool] | None = None
         self.contract: Contract | rpc.Error = wallet_conn.get_contract(self.address, Path(config.TORNADO_ABI_PATH).read_text())
         if rpc.is_error(self.contract):
-            raise VerificationError(f'Could not prepare the pool contract: {self.contract}')
+            raise VerificationError(f'WALLET RPC could not prepare the pool contract: {self.contract}')
 
     def check_cancelled(self) -> None:
         if self.cancel is not None and self.cancel():
             raise KeyboardInterrupt
+
+    def rpc_read(self, operation: str, request: Callable[[], Any]) -> Any:
+        """Repeat only a transient verification read, with the same request parameters."""
+        self.check_cancelled()
+        result = request()
+        self.check_cancelled()
+        if result is None or (isinstance(result, rpc.Error) and result.code in (
+            rpc.ErrorCode.TX_HASH_NOT_FOUND, rpc.ErrorCode.CONNECTION_ABORTED,
+            rpc.ErrorCode.GATEWAY_TIMEOUT, rpc.ErrorCode.RPC_CALL_RATE_LIMIT,
+        )):
+            log.warn(self.tag, f'{operation}: {result or "empty response"}; retrying once')
+            sleep(config.RPC_RETRY_INTERVAL_SEC)
+            self.check_cancelled()
+            result = request()
+            self.check_cancelled()
+        if result is None or isinstance(result, rpc.Error):
+            raise VerificationError(f'{operation}: {result or "empty response"}')
+        return result
 
     def read(self, path: Path | None = None, *, full: bool = False) -> CheckResult:
         path = self.path if path is None else path
@@ -81,13 +102,13 @@ class DatabaseCheck:
             db.execute('BEGIN')
             full = full or not database.indexed(db)
             if full and db.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
-                raise sqlite3.DatabaseError('SQLite physical integrity check failed')
+                raise CorruptionError('SQLite physical integrity check failed')
             state = db.execute('SELECT latest_blk_num, latest_leaf_index, unspent_count FROM t_info').fetchall()
             if len(state) != 1:
-                raise sqlite3.DatabaseError('Expected exactly one database checkpoint')
+                raise CorruptionError('Expected exactly one database checkpoint')
             block, last_index, unspent = state[0]
             if any(type(value) is not int for value in state[0]) or block < 0:
-                raise sqlite3.DatabaseError('Invalid database checkpoint values')
+                raise CorruptionError('Invalid database checkpoint values')
             if full:
                 count, unique_leaf, unique_commitment, first, last = db.execute(
                     'SELECT COUNT(*), COUNT(DISTINCT leaf_index), COUNT(DISTINCT commitment COLLATE NOCASE), '
@@ -133,37 +154,36 @@ class DatabaseCheck:
         self.check_cancelled()
         if block < self.deployment:
             return 0
-        count = rpc.contract_call(self.contract, 'nextIndex', block_identifier=block)
-        self.check_cancelled()
+        operation = f'WALLET RPC eth_call nextIndex at block {block}'
+        count = self.rpc_read(operation, lambda: rpc.contract_call(self.contract, 'nextIndex', block_identifier=block))
         if type(count) is not int or not 0 <= count <= 2 ** config.MERKLE_TREE_HEIGHT:
-            raise VerificationError(f'Could not read nextIndex at block {block}: {count}')
+            raise VerificationError(f'{operation}: invalid deposit count')
         return count
 
     def chain_deposit(self, row: DepositRow) -> EventDeposit:
-        self.check_cancelled()
-        receipt = self.data_conn.transaction_receipt(HexBytes(row[2]))
-        self.check_cancelled()
-        if rpc.is_error(receipt) or not isinstance(receipt, Mapping):
-            raise VerificationError(f'Could not read the deposit receipt for {row[2]}: {receipt}')
-        matches = [event for event in receipt.get('logs', [])
-                   if str(event.get('address', '')).lower() == self.address.lower()
-                   and len(event.get('topics', [])) == 2
-                   and HexBytes(event['topics'][0]) == EventDeposit.event_hash()
-                   and HexBytes(event['topics'][1]) == HexBytes(row[3])]
+        tx_hash = HexBytes(row[2])
+        operation = f'DATA RPC eth_getTransactionReceipt for {tx_hash.to_0x_hex()}'
+        receipt = self.rpc_read(operation, lambda: self.data_conn.transaction_receipt(tx_hash))
+        if (not isinstance(receipt, Mapping) or receipt.get('status') != 1
+                or HexBytes(receipt.get('transactionHash', b'')) != tx_hash
+                or type(receipt.get('blockNumber')) is not int or not isinstance(receipt.get('logs'), (list, tuple))):
+            raise VerificationError(f'{operation}: invalid receipt')
+        pool_deposits = [event for event in receipt['logs']
+                         if str(event.get('address', '')).lower() == self.address.lower()
+                         and len(event.get('topics', [])) == 2
+                         and HexBytes(event['topics'][0]) == EventDeposit.event_hash()]
+        if any(event.get('removed', False) or event.get('blockNumber') != receipt['blockNumber']
+               or HexBytes(event.get('transactionHash', b'')) != tx_hash for event in pool_deposits):
+            raise VerificationError(f'{operation}: deposit log does not belong to the receipt')
+        matches = [event for event in pool_deposits if HexBytes(event['topics'][1]) == HexBytes(row[3])]
+        if not matches and pool_deposits:
+            raise DepositMismatch(f'Commitment {row[3]} does not match its saved deposit transaction')
         if len(matches) != 1:
-            pool_deposits = [event for event in receipt.get('logs', [])
-                             if str(event.get('address', '')).lower() == self.address.lower()
-                             and len(event.get('topics', [])) == 2
-                             and HexBytes(event['topics'][0]) == EventDeposit.event_hash()]
-            if (not matches and pool_deposits and receipt.get('status') == 1
-                    and HexBytes(receipt.get('transactionHash', b'')) == HexBytes(row[2])
-                    and type(receipt.get('blockNumber')) is int):
-                raise DepositMismatch(f'Commitment {row[3]} does not match its saved deposit transaction')
-            raise VerificationError(f'The receipt does not identify exactly one deposit for commitment {row[3]}')
+            raise VerificationError(f'{operation}: receipt does not identify exactly one deposit for commitment {row[3]}')
         event = matches[0]
         data = HexBytes(event['data'])
-        if len(data) != 64 or event.get('removed', False) or type(event.get('blockNumber')) is not int:
-            raise VerificationError('Malformed deposit receipt')
+        if len(data) != 64:
+            raise VerificationError(f'{operation}: malformed deposit receipt')
         return EventDeposit(int.from_bytes(data[32:], 'big'), event['blockNumber'],
                             HexBytes(event['transactionHash']), HexBytes(event['topics'][1]),
                             int.from_bytes(data[:32], 'big'))
@@ -187,18 +207,21 @@ class DatabaseCheck:
         return value
 
     def inspect(self, *, path: Path | None = None, balances: bool = False) -> CheckResult:
+        def report_damage(reasons: list[str]) -> None:
+            self.damaged = True
+            self.error = '; '.join(reasons)
+            log.error(self.tag, f'Database corruption detected: {self.error}')
+
         self.check_cancelled()
         result = self.read(path, full=balances)
         self.check_cancelled()
         if result.damaged:
-            self.damaged = True
-            log.error(self.tag, f'Database corruption detected: {"; ".join(result.reasons)}')
+            report_damage(result.reasons)
         for name, connection in (('DATA', self.data_conn), ('WALLET', self.wallet_conn)):
-            self.check_cancelled()
-            identity = connection.remote_chain_id()
-            self.check_cancelled()
+            identity = self.rpc_read(f'{name} RPC eth_chainId', connection.remote_chain_id)
             if identity != self.chain.value:
-                raise VerificationError(f'{name} RPC: expected chain {self.chain.value}, received {identity}')
+                actual = identity if type(identity) is int else 'an invalid chain ID'
+                raise VerificationError(f'{name} RPC eth_chainId: expected chain {self.chain.value}, received {actual}')
         local_reasons = len(result.reasons)
         if result.last is not None:
             try:
@@ -214,14 +237,12 @@ class DatabaseCheck:
             if result.actual_last is not None and result.actual_last.blk_num > result.block:
                 result.block = result.actual_last.blk_num
         if len(result.reasons) > local_reasons:
-            self.damaged = True
-            log.error(self.tag, f'Database corruption detected: {"; ".join(result.reasons[local_reasons:])}')
+            report_damage(result.reasons)
         result.next_index = self.chain_count(result.block)
         if result.deposits != result.next_index:
             result.reasons.append(f'{result.deposits} stored deposits, but nextIndex is {result.next_index} '
                                   f'at saved block {result.block}')
-            self.damaged = True
-            log.error(self.tag, f'Database corruption detected: {result.reasons[-1]}')
+            report_damage(result.reasons)
         if balances:
             denomination = helper_func.unit_to_wei(self.unit, self.meta.decimals[self.symbol])
             difference = self.balance(result.block) - denomination * (result.deposits - result.withdrawals)
@@ -313,20 +334,29 @@ class DatabaseCheck:
 
     def check(self) -> bool:
         self.damaged = False
+        self.error = None
         if not self.path.exists():
             return True
         try:
             result = self.inspect()
             if not result.damaged:
                 return True
-            log.error(self.tag, f'Database corruption detected: {"; ".join(result.reasons)}')
+            self.error = '; '.join(result.reasons)
             try:
                 self.locate(result)
             except VerificationError as error:
                 log.error(self.tag, f'Could not locate the damage: {error}')
-            log.error(self.tag, 'Stopping database initialization; run cli.py --db_fix to check and repair all databases')
-        except (VerificationError, sqlite3.Error, ValueError) as error:
-            log.error(self.tag, f'Database verification failed; synchronization will not start: {error}')
+        except CorruptionError as error:
+            self.damaged = True
+            self.error = str(error)
+        except VerificationError as error:
+            rpc_failure = f'RPC verification unavailable: {error}'
+            self.error = f'{self.error}. {rpc_failure}' if self.damaged else rpc_failure
+        except (sqlite3.Error, ValueError) as error:
+            self.error = f'Database verification failed: {error}'
+        if self.damaged:
+            self.error = f'Database corruption detected: {self.error}. Run cli.py --db_fix.'
+        log.error(self.tag, self.error)
         return False
 
     def events(self, start: int, end: int) -> tuple[list[EventDeposit], list[EventWithdraw]]:

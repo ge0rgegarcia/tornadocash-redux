@@ -190,7 +190,12 @@ def test_db_fix_action_returns_after_success(monkeypatch: pytest.MonkeyPatch) ->
     repair.assert_called_once_with()
 
 
-def test_pool_rejects_corruption_before_opening_or_polling(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(('damaged', 'reason'), [
+    (True, 'Deposit indices are not continuous.'),
+    (False, 'WALLET RPC could not verify nextIndex at the saved block.'),
+])
+def test_pool_reports_failed_check_before_opening_or_polling(monkeypatch: pytest.MonkeyPatch,
+                                                            damaged: bool, reason: str) -> None:
     instance: pool.Tornado = object.__new__(pool.Tornado)
     instance.initialized = False
     instance.database_damaged = False
@@ -205,12 +210,13 @@ def test_pool_rejects_corruption_before_opening_or_polling(monkeypatch: pytest.M
     instance.db = SimpleNamespace(open=Mock())
     instance.poller = SimpleNamespace(add_handler=Mock(), start=Mock())
     instance._stop_connections = Mock()
-    verifier = SimpleNamespace(check=Mock(return_value=False), damaged=True)
+    verifier = SimpleNamespace(check=Mock(return_value=False), damaged=damaged, error=reason)
     factory = Mock(return_value=verifier)
     monkeypatch.setattr(pool.check, 'DatabaseCheck', factory)
 
     assert not instance.init(sync_only=True)
-    assert instance.database_damaged
+    assert instance.database_damaged is damaged
+    assert instance.initialization_error == reason
     factory.assert_called_once_with(instance.chain, instance.symbol, instance.unit,
                                     instance.data_conn, instance.wallet_conn)
     verifier.check.assert_called_once_with()

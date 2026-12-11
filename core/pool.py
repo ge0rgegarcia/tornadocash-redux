@@ -52,6 +52,7 @@ class Tornado(PoolPoller.Handler):
         self.data_external      : bool                         = self.data_conn is not None
         self.wallet_external    : bool                         = wallet_conn is not None  # If True, the RPC connection is managed outside
         self.initialized        : bool                         = False
+        self.initialization_error: str | None                  = None
         self.database_damaged   : bool                         = False
         self.sync_only          : bool                         = False  # If True, only sync events; withdrawal is unavailable
         self.db                 : database.Interface           = database.create(database.Backend.SQLITE)
@@ -118,29 +119,38 @@ class Tornado(PoolPoller.Handler):
                 return self._init_tree()
             log.debug(self.tag, 'init() already initialized')
             return True
+        self.initialization_error = None
+        self.database_damaged = False
         # Start the data and wallet connections independently.
-        for rpc_conn, rpc_external in ((self.data_conn, self.data_external), (self.wallet_conn, self.wallet_external)):
+        for role, rpc_conn, rpc_external in (('DATA', self.data_conn, self.data_external),
+                                             ('WALLET', self.wallet_conn, self.wallet_external)):
             if not rpc_external:
                 if not rpc_conn.start():
-                    log.error(self.tag, f'Failed to start RPC connection for {self.chain}')
+                    self.initialization_error = f'Failed to start {role} RPC for {self.chain.name}.'
+                    log.error(self.tag, self.initialization_error)
                     return False
             elif not rpc_conn.started():
-                log.error(self.tag, 'The external RPC connection is not started')
+                self.initialization_error = f'{role} RPC is not running for {self.chain.name}.'
+                log.error(self.tag, self.initialization_error)
                 return False
         # Verify saved history before opening a writable database or starting polling.
         try:
             verifier = check.DatabaseCheck(self.chain, self.symbol, self.unit, self.data_conn, self.wallet_conn)
             if not verifier.check():
                 self.database_damaged = verifier.damaged
+                self.initialization_error = verifier.error
                 self._stop_connections()
                 return False
         except (check.VerificationError, OSError, ValueError) as error:
+            self.initialization_error = (str(error) if isinstance(error, check.VerificationError)
+                                         else 'Could not initialize the database check.')
             log.error(self.tag, f'Database verification failed: {error}')
             self._stop_connections()
             return False
         # Open database
         if not self.db.open(self.chain, self.symbol, self.unit):
-            log.error(self.tag, f'Opening database failed for {self.chain}_{self.unit}{self.symbol}')
+            self.initialization_error = 'Could not open the pool database.'
+            log.error(self.tag, f'{self.chain}_{self.unit}{self.symbol}: {self.initialization_error}')
             return False
         try:
             if not self.db.check_integrity(full=False):
