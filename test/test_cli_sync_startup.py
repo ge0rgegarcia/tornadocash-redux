@@ -31,7 +31,7 @@ def startup(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
     def close(kind, identity):
         with lock:
-            assert not env.active, 'Resources closed while a database check was still running'
+            assert not any(item[0] == identity[0] for item in env.active), 'Closed a resource still in use by this chain'
             env.events.append((kind, identity))
 
     def connect(chain, url):
@@ -66,19 +66,20 @@ def startup(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
                     env.events.append(('checked', identity))
 
         instance = SimpleNamespace(chain=chain, symbol=symbol, unit=unit, data_conn=data_conn,
-                                   wallet_conn=wallet_conn, reader=reader,
+                                   wallet_conn=wallet_conn, reader=reader, initialization_error='RPC verification unavailable',
                                    init=Mock(side_effect=initialize),
                                    un_init=Mock(side_effect=lambda: close('un_init', identity)))
         with lock:
             env.instances.append(instance)
         return instance
 
-    def synchronize(instances, keep):
+    def synchronize(instances, keep, cancel):
+        chain = instances[0].chain
         with lock:
-            assert not env.active
-            assert len([event for event in env.events if event[0] == 'checked']) == 4
-            env.events.append(('sync',))
-        return True
+            assert not any(item[0] == chain for item in env.active)
+            assert [item.unit for item in instances] == list(units)
+            env.events.append(('sync', chain))
+        return not cancel()
 
     env.sync = Mock(side_effect=synchronize)
     monkeypatch.setattr(cli.helper_func, 'load_metadata', lambda: metadata)
@@ -101,35 +102,42 @@ def assert_closed(env: SimpleNamespace) -> None:
         connection.stop.assert_called_once_with()
 
 
-def test_sync_startup_checks_chains_in_parallel_and_waits_before_sync(startup: SimpleNamespace) -> None:
+def test_sync_startup_checks_chains_in_parallel_and_starts_each_ready_chain(startup: SimpleNamespace) -> None:
     env = startup
     barrier = Barrier(2)
+    eth_synced = Event()
+    original_sync = env.sync.side_effect
 
     def initialize(instance):
         if instance.unit == env.units[0]:
             barrier.wait(timeout=5)
-            env.sync.assert_not_called()
+            if instance.chain == ChainID.BSC:
+                assert eth_synced.wait(timeout=5)
         return True
 
+    def synchronize(instances, keep, cancel):
+        result = original_sync(instances, keep, cancel)
+        if instances[0].chain == ChainID.ETHEREUM:
+            eth_synced.set()
+        return result
+
+    env.sync.side_effect = synchronize
     env.on_init = initialize
-    assert cli.sync_all_events(keep=True)
-    instances, keep = env.sync.call_args.args
-    assert keep
-    assert [(instance.chain, instance.unit) for instance in instances] == [
-        (chain, unit) for chain in env.chains for unit in env.units
-    ]
-    thread_ids = {event[2] for event in env.events if event[0] == 'init'}
-    assert len(thread_ids) == 2
-    for chain in env.chains:
-        chain_instances = [instance for instance in instances if instance.chain == chain]
-        first, second = chain_instances
+    assert cli.sync_all_events(keep=False)
+    assert env.sync.call_count == 2
+    assert [call.args[0][0].chain for call in env.sync.call_args_list] == list(env.chains)
+    assert len({event[2] for event in env.events if event[0] == 'init'}) == 2
+    for call in env.sync.call_args_list:
+        (first, second), keep, _ = call.args
+        assert not keep
+        assert first.chain == second.chain
         assert first.reader is second.reader
         assert first.data_conn is second.data_conn
         assert first.wallet_conn is second.wallet_conn
         assert first.data_conn is not first.wallet_conn
         assert first.reader.data_conn is first.data_conn
         sequence = [event[0] for event in env.events
-                    if event[0] in ('init', 'checked') and event[1][0] == chain]
+                    if event[0] in ('init', 'checked') and event[1][0] == first.chain]
         assert sequence == ['init', 'checked', 'init', 'checked']
     assert_closed(env)
 
@@ -152,40 +160,56 @@ def test_sync_startup_logs_before_checks_and_reports_completion(startup: SimpleN
     assert_closed(env)
 
 
-@pytest.mark.parametrize('outcome', [False, KeyboardInterrupt(), RuntimeError('check failed')])
-def test_sync_startup_failure_settles_workers_before_cleanup(
-    startup: SimpleNamespace, outcome: bool | BaseException,
-) -> None:
+@pytest.mark.parametrize('outcome', [False, RuntimeError('check failed')])
+def test_sync_startup_failure_only_stops_affected_chain(startup: SimpleNamespace, outcome) -> None:
     env = startup
-    barrier = Barrier(2)
-    failed = Event()
 
     def initialize(instance):
-        if instance.unit == env.units[0]:
-            barrier.wait(timeout=5)
-            if instance.chain == ChainID.ETHEREUM:
-                failed.set()
-                if isinstance(outcome, BaseException):
-                    raise outcome
-                return outcome
-            assert failed.wait(timeout=5)
-            # A sibling failure must not close this worker's resources mid-check.
-            assert all(connection.stop.call_count == 0 for connection in env.connections)
-            assert all(pool.un_init.call_count == 0 for pool in env.instances)
+        if instance.chain == ChainID.ETHEREUM and instance.unit == env.units[-1]:
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
         return True
 
     env.on_init = initialize
-    try:
-        result = cli.sync_all_events(keep=False)
-    except RuntimeError as error:
-        assert isinstance(outcome, RuntimeError) and error is outcome
-    else:
-        assert result is False
-    env.sync.assert_not_called()
+    assert cli.sync_all_events(keep=False) is False
+    env.sync.assert_called_once()
+    assert [pool.chain for pool in env.sync.call_args.args[0]] == [ChainID.BSC] * 2
+    assert 'Chains synchronized: bsc; incomplete: ethereum' in env.logs
     assert_closed(env)
 
 
-def test_sync_startup_connection_failure_does_not_start_sync(
+@pytest.mark.parametrize('keep', [False, True])
+def test_sync_all_rpc_failure_does_not_cancel_healthy_chain_until_signal(startup: SimpleNamespace,
+                                                                        keep: bool) -> None:
+    env = startup
+    bsc_failed = Event()
+    original_log = cli.log.warn
+
+    def log_warn(tag, message):
+        original_log(tag, message)
+        if 'bsc synchronization incomplete' in message:
+            bsc_failed.set()
+
+    def synchronize(instances, mode, cancel):
+        assert instances[0].chain == ChainID.ETHEREUM
+        assert mode is keep
+        assert bsc_failed.wait(timeout=5)
+        assert not cancel()
+        signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+        assert cancel()
+        return False
+
+    env.on_init = lambda instance: instance.chain != ChainID.BSC
+    env.sync.side_effect = synchronize
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(cli.log, 'warn', log_warn)
+        assert cli.sync_all_events(keep=keep) is False
+    env.sync.assert_called_once()
+    assert_closed(env)
+
+
+def test_sync_startup_connection_failure_does_not_start_affected_chain(
     startup: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     env = startup
@@ -200,7 +224,8 @@ def test_sync_startup_connection_failure_does_not_start_sync(
 
     monkeypatch.setattr(cli.rpc, 'Connection', connect)
     assert cli.sync_all_events(keep=False) is False
-    env.sync.assert_not_called()
+    env.sync.assert_called_once()
+    assert all(item.chain == ChainID.BSC for item in env.sync.call_args.args[0])
     assert_closed(env)
 
 
@@ -227,7 +252,7 @@ def test_sync_startup_reports_progress_while_checks_are_waiting(
     monkeypatch.setattr(cli, 'wait', wait)
     assert cli.sync_all_events(keep=False)
     assert waits[0] == 5
-    assert any('Database checks in progress: 0/2 chains ready' in line for line in env.logs)
+    assert any('Database checks in progress: bsc, ethereum' in line for line in env.logs)
     assert_closed(env)
 
 

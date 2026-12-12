@@ -50,7 +50,7 @@ def environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamesp
             sync_steps.append(('start', chain, symbol))
             return True
 
-        def wait_sync() -> bool:
+        def wait_sync(cancel=None) -> bool:
             assert result.start_gate.is_set()
             sync_steps.append(('wait', chain, symbol))
             return True
@@ -355,15 +355,18 @@ def test_sync_all_pools_are_started_with_shared_sources(environment: SimpleNames
                                                      Symbol.DAI: {TornadoUnit.UNIT_100: None}}),
         ChainID.BSC: SimpleNamespace(deployment={Symbol.BNB: {TornadoUnit.UNIT_1: None}}),
     })
-    cli.sync_all_events(keep=False)
+    assert cli.sync_all_events(keep=False)
     eth = next(instance for instance in environment.instances
                if instance.chain == ChainID.ETHEREUM and instance.symbol == Symbol.ETH)
     dai = next(instance for instance in environment.instances
                if instance.chain == ChainID.ETHEREUM and instance.symbol == Symbol.DAI)
     bnb = next(instance for instance in environment.instances if instance.chain == ChainID.BSC)
     assert eth.reader is dai.reader and eth.reader is not bnb.reader
-    assert eth.start_gate is dai.start_gate is bnb.start_gate
-    assert [action for action, _, _ in environment.sync_steps] == ['start'] * 3 + ['wait'] * 3
+    assert eth.start_gate is dai.start_gate and eth.start_gate is not bnb.start_gate
+    assert [action for action, chain, _ in environment.sync_steps if chain == ChainID.ETHEREUM] == [
+        'start', 'start', 'wait', 'wait',
+    ]
+    assert [action for action, chain, _ in environment.sync_steps if chain == ChainID.BSC] == ['start', 'wait']
     for instance in environment.instances:
         instance.init.assert_called_once_with(sync_only=True)
         instance.stop_sync.assert_called_once()
@@ -444,6 +447,26 @@ def test_sync_keep_waits_for_healthy_pool_after_another_stops(environment: Simpl
     sleep.assert_called_once_with(0.5)
     for pool in (eth, dai):
         pool.stop_sync.assert_called_once()
+
+
+@pytest.mark.parametrize('keep', [False, True])
+def test_sync_pool_wait_can_be_interrupted(environment: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+                                          keep: bool) -> None:
+    wallet_conn = cli.rpc.Connection(ChainID.ETHEREUM, 'mock://ETHEREUM')
+    pool = cli.Tornado(ChainID.ETHEREUM, Symbol.ETH, TornadoUnit.UNIT_1, wallet_conn)
+    stopping = Event()
+
+    def wait_sync(cancel):
+        stopping.set()
+        return not cancel()
+
+    pool.poller.wait_sync = Mock(side_effect=wait_sync)
+    pool.poller.is_started = Mock(return_value=True)
+    monkeypatch.setattr(cli, 'sleep', lambda _: stopping.set())
+    assert not cli._sync_pools([pool], keep, stopping.is_set)
+    assert stopping.is_set()
+    pool.stop_sync.assert_called_once()
+    pool.remove_all_handlers.assert_called_once()
 
 
 def test_relayer_withdraw_failed_receipt_reports_failure_and_cleans_up(environment: SimpleNamespace,
