@@ -93,6 +93,8 @@ Or, sync all deployments:
 
 It is recommended to keep the program running to stay synchronized with the blockchain, simply add a `--keep` option to `--sync` or `--sync_all` command.  
 
+`--sync_all` starts each chain as soon as its databases pass verification. If an RPC cannot verify a saved block, other chains can still sync. Check the reported DATA or WALLET endpoint and rerun the command. The WebUI shows the affected pool's status while other pools remain available.
+
 To check and repair all databases serially, stop the WebUI and other sync processes, then run `python cli.py --db_fix`. Repairs preserve the saved synchronization target and keep original backups in `db/.db_fix_backups/`.
 
 ### RPC Service (Optional)

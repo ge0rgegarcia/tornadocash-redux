@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from functools import partial
 from hexbytes import HexBytes
 from http.client import HTTPConnection
@@ -16,6 +17,7 @@ import os
 import pytest
 import select
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -1062,7 +1064,9 @@ def test_failed_connection_marks_all_instances_and_closes(backend: webui.Backend
             item.tornado = None
         await backend.start()
         assert not backend.status()['ready']
-        assert all(row['state'] == 'error' for row in backend.status()['instances'])
+        assert all(row['state'] == 'error' and failure_role.upper() in row['message']
+                   for row in backend.status()['instances'])
+        assert not backend.data_conns and not backend.wallet_conns
         await backend.close()
 
     asyncio.run(scenario())
@@ -1072,35 +1076,77 @@ def test_failed_connection_marks_all_instances_and_closes(backend: webui.Backend
         rpc_conn.stop.assert_called_once()
 
 
-def test_confirmed_database_corruption_propagates_and_closes_startup_connections(
-    backend: webui.Backend, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize('reason', ['Database corruption detected: missing deposit index. Run cli.py --db_fix.',
+                                    'WALLET RPC could not verify nextIndex at the saved block: RPC_AUTH_FAILED'])
+def test_slow_and_failed_pool_does_not_block_other_chains_or_stop_the_server(
+    backend: webui.Backend, monkeypatch: pytest.MonkeyPatch, reason: str,
 ) -> None:
-    item: webui.Instance = backend.instances[INSTANCE]
-    item.tornado = None
-    backend.instances = {INSTANCE: item}
-    data_conn = SimpleNamespace(start=Mock(return_value=True), request_stop=Mock(), stop=Mock())
-    wallet_conn = SimpleNamespace(start=Mock(return_value=True), request_stop=Mock(), stop=Mock())
-    monkeypatch.setattr(webui.rpc, 'Connection', lambda chain, url:
-                        data_conn if url == webui.config.RPC_URLS_DATA[chain] else wallet_conn)
-    tornado = SimpleNamespace(init=Mock(return_value=False), database_damaged=True,
-                              un_init=Mock(), start_sync=Mock())
-    monkeypatch.setattr(webui, 'Tornado', Mock(return_value=tornado))
+    for instance in backend.instances.values():
+        instance.tornado = None
+    slow_name = 'bsc-dai-1'
+    backend.metadata[ChainID.BSC] = backend.metadata[ChainID.ETHEREUM]
+    for unit in (TornadoUnit.UNIT_1, TornadoUnit.UNIT_10):
+        backend.instances[f'bsc-dai-{unit.value}'] = webui.Instance(ChainID.BSC, Symbol.DAI, unit)
+    for urls in (webui.config.RPC_URLS_DATA, webui.config.RPC_URLS_WALLET):
+        monkeypatch.setitem(urls, ChainID.BSC, 'mock://bsc')
+    monkeypatch.setattr(webui.rpc, 'Connection', lambda *args: SimpleNamespace(
+        start=Mock(return_value=True), request_stop=Mock(), stop=Mock()))
+
+    waiting, release = threading.Event(), threading.Event()
+    failed = FakeTornado()
+    failed.initialization_error = reason
+    failed.start_sync = Mock()
+
+    def check_slow(*, sync_only: bool) -> bool:
+        waiting.set()
+        assert release.wait(5)
+        return False
+
+    failed.init.side_effect = check_slow
+
+    def create(chain, symbol, unit, *args, **kwargs):
+        if chain == ChainID.BSC and unit == TornadoUnit.UNIT_1:
+            return failed
+        pool = FakeTornado()
+        pool.db = SimpleNamespace(get_event_counts=lambda: (8, 3))
+        pool.add_handler, pool.start_sync = Mock(), Mock(return_value=True)
+        return pool
+
+    monkeypatch.setattr(webui, 'Tornado', create)
 
     async def scenario() -> None:
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=2))
+        startup = asyncio.create_task(backend.start())
+
+        async def wait_for_chains() -> None:
+            while not waiting.is_set() or backend.instances[INSTANCE].tornado is None:
+                await asyncio.sleep(0.005)
+
         try:
-            with pytest.raises(webui.check.CorruptionError, match='corruption detected'):
-                await backend.start()
+            await asyncio.wait_for(wait_for_chains(), 2)
+            assert not startup.done()
+            assert await asyncio.wait_for(asyncio.to_thread(backend.dispatch, 'approve', PARAMS), 2) == {'from': ACCOUNT}
+            rows = {row['id']: row for row in backend.status()['instances']}
+            assert rows[slow_name]['state'] == 'initializing' and rows[INSTANCE]['ready']
+            release.set()
+            await startup
+            rows = {row['id']: row for row in backend.status()['instances']}
+            assert rows[slow_name]['state'] == 'error' and rows[slow_name]['message'] == reason
+            assert all(row['ready'] for name, row in rows.items() if name != slow_name)
+            assert not backend.stopping and backend.instances[slow_name].tornado is None
+            with pytest.raises(ValueError, match='unavailable'):
+                backend.dispatch('approve', {**PARAMS, 'instance': slow_name})
         finally:
+            release.set()
+            await startup
             await backend.close()
 
     asyncio.run(scenario())
-    assert backend.stopping
-    assert item.error == 'Database corruption detected.'
-    assert item.tornado is None
-    tornado.start_sync.assert_not_called()
-    tornado.un_init.assert_called_once_with()
-    data_conn.stop.assert_called_once_with()
-    wallet_conn.stop.assert_called_once_with()
+    failed.start_sync.assert_not_called()
+    failed.un_init.assert_called_once_with()
+    for connection in (*backend.data_conns.values(), *backend.wallet_conns.values()):
+        connection.stop.assert_called_once_with()
+        connection.request_stop.assert_called_once_with()
 
 
 def test_ordinary_instance_initialization_failure_remains_nonfatal(
@@ -1110,7 +1156,7 @@ def test_ordinary_instance_initialization_failure_remains_nonfatal(
     item.tornado = None
     backend.data_conns[item.chain] = SimpleNamespace()
     backend.wallet_conns[item.chain] = SimpleNamespace()
-    tornado = SimpleNamespace(init=Mock(return_value=False), database_damaged=False,
+    tornado = SimpleNamespace(init=Mock(return_value=False), initialization_error=None,
                               un_init=Mock(), start_sync=Mock())
     monkeypatch.setattr(webui, 'Tornado', Mock(return_value=tornado))
     backend._start(item, SimpleNamespace())
@@ -1120,16 +1166,50 @@ def test_ordinary_instance_initialization_failure_remains_nonfatal(
     tornado.un_init.assert_called_once_with()
 
 
-@pytest.mark.parametrize('damaged', [False, True])
-def test_webui_run_stops_on_corruption_without_waiting_for_a_signal(
-    monkeypatch: pytest.MonkeyPatch, damaged: bool,
+def test_webui_closes_verified_database_when_poller_start_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    backend = webui.Backend({ChainID.SEPOLIA})
+    name, item = next(iter(backend.instances.items()))
+    backend.instances = {name: item}
+    path = tmp_path / 'pool.sqlite'
+    monkeypatch.setitem(webui.config.DATABASE_PATHS[item.chain][item.symbol], item.unit, str(path))
+    monkeypatch.setattr(webui.rpc, 'Connection', lambda *args: SimpleNamespace(
+        start=lambda: True, started=lambda: True, stop=Mock(), request_stop=Mock(), get_contract=Mock()))
+    checkpoints: list[int] = []
+
+    def fail_start(tornado) -> bool:
+        checkpoint = tornado.db.get_latest_block_number() + 1
+        assert tornado.db.add_synchronized(checkpoint, [], [])
+        assert Path(f'{path}-wal').exists() and Path(f'{path}-shm').exists()
+        checkpoints.append(checkpoint)
+        return False
+
+    monkeypatch.setattr(webui.Tornado, 'start_sync', fail_start)
+
+    async def scenario() -> None:
+        try:
+            await backend.start()
+            assert item.error and item.tornado is None and not backend.stopping
+            assert not Path(f'{path}-wal').exists() and not Path(f'{path}-shm').exists()
+            assert not backend.data_conns and not backend.wallet_conns
+        finally:
+            await backend.close()
+
+    asyncio.run(scenario())
+    with closing(sqlite3.connect(path.as_uri() + '?immutable=1', uri=True)) as db:
+        assert db.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
+        assert db.execute('SELECT latest_blk_num FROM t_info').fetchall() == [(checkpoints[0],)]
+
+
+@pytest.mark.parametrize('fatal', [False, True])
+def test_webui_run_stops_on_unhandled_startup_failure_without_waiting_for_a_signal(
+    monkeypatch: pytest.MonkeyPatch, fatal: bool,
 ) -> None:
     started: asyncio.Event | None = None
 
     async def start() -> None:
         started.set()
-        if damaged:
-            raise webui.check.CorruptionError('Database corruption detected.')
+        if fatal:
+            raise RuntimeError('Startup task failed.')
 
     backend = SimpleNamespace(start=AsyncMock(side_effect=start), request_stop=Mock(), close=AsyncMock())
     monkeypatch.setattr(webui, 'Backend', lambda chains: backend)
@@ -1151,8 +1231,8 @@ def test_webui_run_stops_on_corruption_without_waiting_for_a_signal(
         monkeypatch.setattr(asyncio.get_running_loop(), 'add_signal_handler', Mock())
         task = asyncio.create_task(webui.run())
         await asyncio.wait_for(started.wait(), 1)
-        if damaged:
-            with pytest.raises(webui.check.CorruptionError):
+        if fatal:
+            with pytest.raises(RuntimeError, match='Startup task failed'):
                 await asyncio.wait_for(task, 1)
         else:
             await asyncio.sleep(0)

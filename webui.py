@@ -19,7 +19,7 @@ import re
 import signal
 import threading
 
-from blockchain import check, rpc
+from blockchain import rpc
 from blockchain.sync import ChainReader, EventDeposit, EventWithdraw
 from core import batch_tx
 from core.pool import Tornado
@@ -123,9 +123,9 @@ class Backend:
                     self.instances[name] = Instance(chain, symbol, unit)
 
     async def start(self) -> None:
-        # Start RPC connections
         async def start_chain(chain: ChainID) -> None:
             items: list[Instance] = [item for item in self.instances.values() if item.chain == chain]
+            role: str = 'DATA'
             try:
                 if self.stopping:
                     return
@@ -137,6 +137,7 @@ class Backend:
                     raise RuntimeError('RPC connection failed to start')
                 if self.stopping:
                     return
+                role = 'WALLET'
                 wallet_conn: rpc.Connection = rpc.Connection(chain, config.RPC_URLS_WALLET[chain])
                 self.wallet_conns[chain] = wallet_conn
                 if not await asyncio.to_thread(wallet_conn.start):
@@ -144,19 +145,27 @@ class Backend:
                 if self.stopping:
                     return
                 reader: ChainReader = ChainReader(data_conn, expected_chain_id=chain.value)
-                results: list[Any] = await asyncio.gather(*(asyncio.to_thread(self._start, item, reader) for item in items),
-                                                         return_exceptions=True)
-                for result in results:
-                    if isinstance(result, BaseException):
-                        raise result
-            except check.CorruptionError:
-                raise
             except Exception:
-                message: str = 'RPC initialization failed.'
+                message: str = f'{role} RPC initialization failed.'
                 log.error('WebUI', f'{chain_to_string(chain)}: {message}')
                 for item in items:
                     item.error = message
-        # Then starts core.Tornado
+            else:
+                # A chain shares its RPC workers. Queue one check at a time so a slow
+                # endpoint cannot occupy the threads serving other chains and clients.
+                for item in items:
+                    if self.stopping:
+                        return
+                    await asyncio.to_thread(self._start, item, reader)
+            if not any(item.tornado is not None for item in items):
+                for connections in (self.data_conns, self.wallet_conns):
+                    if chain in connections:
+                        try:
+                            await asyncio.to_thread(connections[chain].stop)
+                            del connections[chain]
+                        except Exception as error:
+                            log.error('WebUI', f'{chain_to_string(chain)} RPC shutdown failed: {type(error).__name__}')
+
         results: list[Any] = await asyncio.gather(*(start_chain(chain) for chain in {item.chain for item in self.instances.values()}),
                                                  return_exceptions=True)
         for result in results:
@@ -175,28 +184,31 @@ class Backend:
                 wallet_conn: rpc.Connection = self.wallet_conns[chain]
                 tornado = Tornado(chain, item.symbol, item.unit, wallet_conn, data_conn=data_conn, reader=reader)
                 if not tornado.init(sync_only=True):
-                    if getattr(tornado, 'database_damaged', False):
-                        raise check.CorruptionError('Database corruption detected; run cli.py --db_fix before restarting.')
-                    raise RuntimeError('Could not initialize database.')
+                    item.error = tornado.initialization_error or 'Instance initialization failed.'
+                    return
                 totals: tuple[int, int] | None = tornado.db.get_event_counts()
                 if totals is None:
-                    raise RuntimeError('Could not read event counts.')
+                    item.error = 'Could not read event counts.'
+                    return
                 item.totals = totals
+                if self.stopping:
+                    return
                 tornado.add_handler(Counters(item))
                 if not tornado.start_sync():
-                    raise RuntimeError('Could not start synchronization.')
+                    item.error = 'Could not start synchronization.'
+                    return
                 item.tornado = tornado
-            except check.CorruptionError:
-                self.request_stop()
-                item.error = 'Database corruption detected.'
-                if tornado is not None:
-                    tornado.un_init()
-                raise
             except Exception:
                 item.error = 'Instance initialization failed.'
-                log.error('WebUI', f'{chain_to_string(item.chain)} {item.unit.value} {item.symbol.value}: {item.error}')
-                if tornado is not None:
-                    tornado.un_init()
+            finally:
+                if item.error:
+                    log.error('WebUI', f'{chain_to_string(item.chain)} {item.unit.value} {item.symbol.value}: {item.error}')
+                if tornado is not None and item.tornado is None:
+                    try:
+                        tornado.un_init()
+                    except Exception as error:
+                        log.error('WebUI', f'{chain_to_string(item.chain)} {item.unit.value} {item.symbol.value} '
+                                           f'cleanup failed: {type(error).__name__}')
 
     def status(self) -> dict[str, Any]:
         rows: list[dict[str, Any]] = []
@@ -224,7 +236,7 @@ class Backend:
             working : bool       = bool(item.activity) and phase not in ('error', 'stopped')
             if working:
                 state = activity if activity in ('syncing', 'building_tree', 'proving', 'relaying') else 'working'
-            message: str = (item.progress or ACTIVITY_MESSAGES[activity]) if working else STATUS_MESSAGES[phase]
+            message: str = (item.progress or ACTIVITY_MESSAGES[activity]) if working else (item.error or STATUS_MESSAGES[phase])
             if phase not in ('syncing', 'ready'):
                 sync['progress'] = sync['remaining_blocks'] = None
             rows.append({
@@ -777,7 +789,5 @@ if __name__ == '__main__':
         asyncio.run(run())
     except KeyboardInterrupt:
         pass
-    except check.CorruptionError:
-        raise SystemExit(1)
     finally:
         log.un_init()
