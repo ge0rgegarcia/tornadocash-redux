@@ -7,24 +7,24 @@ from util.mytype import ChainID, chain_to_string, Second, Symbol, TornadoUnit
 
 # RPC URLs for blockchain data and event synchronization, modify as needed
 RPC_URLS_DATA: dict[ChainID, str] = {
-    ChainID.ETHEREUM : 'https://1rpc.io/eth',
-    ChainID.OPTIMISM : 'https://optimism-rpc.publicnode.com',
-    ChainID.BSC      : 'https://public-bsc-mainnet.fastnode.io',
-    ChainID.POLYGON  : 'https://polygon.drpc.org',
-    ChainID.ARBITRUM : 'https://arbitrum-one-rpc.publicnode.com',
-    ChainID.AVALANCHE: 'https://avalanche-c-chain-rpc.publicnode.com',
-    ChainID.SEPOLIA  : 'https://ethereum-sepolia-rpc.publicnode.com',
+    ChainID.ETHEREUM : 'https://mainnet.gateway.tenderly.co',
+    ChainID.OPTIMISM : 'https://mainnet.optimism.io',
+    ChainID.BSC      : 'https://bsc-mainnet.nodereal.io/v1/64a9df0874fb4a93b9d0a3849de012d3',
+    ChainID.POLYGON  : 'https://tenderly.rpc.polygon.community',
+    ChainID.ARBITRUM : 'https://arbitrum.gateway.tenderly.co',
+    ChainID.AVALANCHE: 'https://avalanche-mainnet.gateway.tenderly.co',
+    ChainID.SEPOLIA  : 'https://sepolia.gateway.tenderly.co',
 }
 
-# RPC URLs for contract calls and wallet transactions, from OneKey's network directory.
+# RPC URLs for contract calls and wallet transactions
 RPC_URLS_WALLET: dict[ChainID, str] = {
-    ChainID.ETHEREUM : 'https://ethereum-rpc.publicnode.com',
+    ChainID.ETHEREUM : 'https://eth.drpc.org',
     ChainID.OPTIMISM : 'https://mainnet.optimism.io',
-    ChainID.BSC      : 'https://bsc-dataseed1.bnbchain.org',
+    ChainID.BSC      : 'https://bsc-rpc.publicnode.com',
     ChainID.POLYGON  : 'https://polygon.drpc.org',
-    ChainID.ARBITRUM : 'https://arb1.arbitrum.io/rpc',
-    ChainID.AVALANCHE: 'https://api.avax.network/ext/bc/C/rpc',
-    ChainID.SEPOLIA  : 'https://ethereum-sepolia-rpc.publicnode.com',
+    ChainID.ARBITRUM : 'https://arb-one.api.pocket.network',
+    ChainID.AVALANCHE: 'https://avalanche.drpc.org',
+    ChainID.SEPOLIA  : 'https://sepolia.gateway.tenderly.co',
 }
 
 # Time interval in seconds to retry RPC calls if they fail
